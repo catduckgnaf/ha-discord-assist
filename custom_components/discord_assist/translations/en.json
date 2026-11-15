@@ -261,6 +261,10 @@
     "duplicate_token": {
       "title": "{entry_title} bot token is also running elsewhere",
       "description": "A message from this bot was seen that this Home Assistant instance did not send, or a Discord Conversation entry with the same bot token is loaded. That means the same bot token is used somewhere else. If it is another gateway client, such as the old Discord Conversation integration or a test bot, both receive every message, both may answer, and actions may run twice: stop it, or disable or remove the entry that uses the same token, then reload this integration. Home Assistant's Discord notify integration with the same token also triggers this; it only sends messages, so it is harmless, but a separate bot token for it avoids the warning."
+    },
+    "role_resolution": {
+      "title": "Discord role mapping may not work",
+      "description": "Discord Assist maps Discord roles to Home Assistant users for this entry, but it could not read a server member's roles. Role-based mapping fails closed, so those users are treated as unmapped until roles can be read. Check that the bot can see the server and its members, then reload the integration."
     }
   }
 }

@@ -31,6 +31,7 @@ from .const import (
     ISSUE_DUPLICATE_TOKEN,
     ISSUE_MESSAGE_CONTENT_INTENT,
     ISSUE_NO_AUTHORIZED_USERS,
+    ISSUE_ROLE_RESOLUTION,
     LEGACY_DOMAIN,
     RECONNECT_DELAY,
     issue_id,
@@ -135,6 +136,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: DiscordConfigEntry) -> b
         )
     _set_issue(hass, entry, ISSUE_NO_AUTHORIZED_USERS, not router.has_authorized_users)
     _set_issue(hass, entry, ISSUE_MESSAGE_CONTENT_INTENT, False)
+    _set_issue(hass, entry, ISSUE_ROLE_RESOLUTION, False)
     _set_issue(
         hass,
         entry,
@@ -266,5 +268,6 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         ISSUE_NO_AUTHORIZED_USERS,
         ISSUE_MESSAGE_CONTENT_INTENT,
         ISSUE_DUPLICATE_TOKEN,
+        ISSUE_ROLE_RESOLUTION,
     ):
         ir.async_delete_issue(hass, DOMAIN, issue_id(kind, entry.entry_id))

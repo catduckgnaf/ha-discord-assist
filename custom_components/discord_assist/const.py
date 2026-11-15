@@ -30,6 +30,7 @@ CONF_CLARIFY_BUTTONS_HEURISTIC = "clarify_buttons_heuristic"
 # Shape: {ha_user_id: {"areas": [...], "domains": [...], "entities": [...],
 # "deny_entities": [...], "read_only": bool}} - see llm_api.resolve_scope.
 CONF_LLM_SCOPES = "llm_scopes"
+CONF_ROLE_MAP = "role_map"
 
 # The LLM API this integration registers for Discord-facing agents.
 LLM_API_ID = "discord_assist"
@@ -77,6 +78,7 @@ SERVICE_RETIRE_MESSAGE = "retire_message"
 ISSUE_NO_AUTHORIZED_USERS = "no_authorized_users"
 ISSUE_MESSAGE_CONTENT_INTENT = "message_content_intent"
 ISSUE_DUPLICATE_TOKEN = "duplicate_token"
+ISSUE_ROLE_RESOLUTION = "role_resolution"
 
 # Event fired when an actionable notification button is pressed (#24).
 EVENT_ACTION = "discord_assist_action"
