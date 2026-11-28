@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Set up Discord Assist",
-        "description": "An existing Discord Conversation bot was found. Import its token and settings (the old entry is disabled, not deleted), or enter a bot token.",
+        "description": "An existing Discord Conversation bot was found. Import its token and settings after disabling the old entry, or enter a bot token.",
         "menu_options": {
           "import_legacy": "Import from Discord Conversation",
           "token": "Enter a bot token"
@@ -55,6 +55,7 @@
       "already_configured": "This Discord bot is already configured.",
       "reauth_successful": "Token updated.",
       "no_legacy_entry": "No Discord Conversation entry is available to import.",
+      "legacy_entry_enabled": "Disable the Discord Conversation entry first under Settings > Devices & services. Both entries would reply to every message with the same bot token.",
       "legacy_invalid_auth": "Discord rejected the token stored in the Discord Conversation entry. Set up with a new token instead.",
       "cannot_connect": "Could not reach Discord. Check connectivity and try again."
     }
