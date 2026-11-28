@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.2
+
+### Changed
+
+- Legacy import now requires the Discord Conversation entry to be disabled first and never modifies it.
+
 ## 0.3.1
 
 ### Added

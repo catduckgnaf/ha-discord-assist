@@ -147,7 +147,9 @@ async def test_reauth_rejects_different_bot(hass: HomeAssistant):
     assert entry.data[CONF_TOKEN] == "old"
 
 
-async def test_import_from_legacy_entry(hass: HomeAssistant):
+async def test_import_from_enabled_legacy_entry_aborts_without_modifying_it(
+    hass: HomeAssistant,
+):
     legacy = MockConfigEntry(
         domain=LEGACY_DOMAIN,
         unique_id="botid-1",
@@ -155,6 +157,46 @@ async def test_import_from_legacy_entry(hass: HomeAssistant):
         options={CONF_AGENT_ID: "conversation.ollama", CONF_USER_MAP: {"7": "ha-a"}},
     )
     legacy.add_to_hass(hass)
+
+    with (
+        patch(
+            "custom_components.discord_assist.config_flow.validate_token",
+            new=AsyncMock(return_value="botid-1"),
+        ),
+        patch(
+            "custom_components.discord_assist.async_setup_entry",
+            new=AsyncMock(return_value=True),
+        ),
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": SOURCE_USER}
+        )
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"next_step_id": "import_legacy"}
+        )
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "legacy_entry_enabled"
+    assert legacy.disabled_by is None
+    assert legacy.data == {CONF_TOKEN: "legacy-token", "bot_id": "botid-1"}
+    assert legacy.options == {
+        CONF_AGENT_ID: "conversation.ollama",
+        CONF_USER_MAP: {"7": "ha-a"},
+    }
+
+
+async def test_import_from_disabled_legacy_entry_copies_settings_without_modifying_it(
+    hass: HomeAssistant,
+):
+    legacy = MockConfigEntry(
+        domain=LEGACY_DOMAIN,
+        unique_id="botid-1",
+        data={CONF_TOKEN: "legacy-token", "bot_id": "botid-1"},
+        options={CONF_AGENT_ID: "conversation.ollama", CONF_USER_MAP: {"7": "ha-a"}},
+        disabled_by=ConfigEntryDisabler.USER,
+    )
+    legacy.add_to_hass(hass)
+
     with (
         patch(
             "custom_components.discord_assist.config_flow.validate_token",
@@ -172,7 +214,13 @@ async def test_import_from_legacy_entry(hass: HomeAssistant):
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {"next_step_id": "import_legacy"}
         )
+
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["data"][CONF_TOKEN] == "legacy-token"
     assert result["options"][CONF_USER_MAP] == {"7": "ha-a"}
     assert legacy.disabled_by is ConfigEntryDisabler.USER
+    assert legacy.data == {CONF_TOKEN: "legacy-token", "bot_id": "botid-1"}
+    assert legacy.options == {
+        CONF_AGENT_ID: "conversation.ollama",
+        CONF_USER_MAP: {"7": "ha-a"},
+    }

@@ -8,7 +8,6 @@ from typing import Any
 import voluptuous as vol
 from homeassistant.config_entries import (
     ConfigEntry,
-    ConfigEntryDisabler,
     ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
@@ -233,15 +232,17 @@ class DiscordAssistConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_import_legacy(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Copy token and settings from a Discord Conversation entry.
+        """Copy token and settings from a disabled Discord Conversation entry.
 
-        The old entry is disabled, not deleted, so the same bot token is never
-        driven by two integrations at once and the move can be undone.
+        Requiring the old entry to be disabled avoids running two gateway
+        clients with the same bot token. The legacy entry is never modified.
         """
         legacy = self._importable_legacy_entries()
         if not legacy:
             return self.async_abort(reason="no_legacy_entry")
         old = legacy[0]
+        if old.disabled_by is None:
+            return self.async_abort(reason="legacy_entry_enabled")
         try:
             bot_id = await validate_token(old.data[CONF_TOKEN])
         except InvalidAuth:
@@ -250,9 +251,6 @@ class DiscordAssistConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="cannot_connect")
         await self.async_set_unique_id(bot_id)
         self._abort_if_unique_id_configured()
-        await self.hass.config_entries.async_set_disabled_by(
-            old.entry_id, ConfigEntryDisabler.USER
-        )
         return self.async_create_entry(
             title="Discord Assist",
             data={CONF_TOKEN: old.data[CONF_TOKEN], CONF_BOT_ID: bot_id},

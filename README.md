@@ -105,7 +105,7 @@ Commands follow the same rules as plain messages: the channel must be one the bo
 
 ## Migrating from Discord Conversation
 
-If the Discord Conversation integration is already set up, adding Discord Assist offers **Import from Discord Conversation**. That copies the bot token and every setting, then disables (does not delete) the old entry so the bot is not driven twice. Once you are happy, remove Discord Conversation from the Marketplace (or HACS). Unmapped, non-allowlisted users who could use the old integration are ignored here.
+If the Discord Conversation integration is already set up, first disable its entry under **Settings → Devices & services**, then add Discord Assist and choose **Import from Discord Conversation**. Both entries would reply to every message with the same bot token, so Discord Assist aborts the import while the old entry is enabled. The import copies the bot token and settings only; it never modifies the old entry. Once you are happy, remove Discord Conversation from the Marketplace (or HACS). Unmapped, non-allowlisted users who could use the old integration are ignored here.
 
 ## Getting good answers
 
