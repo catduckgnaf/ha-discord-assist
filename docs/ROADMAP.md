@@ -315,17 +315,46 @@ Switching the scope does not migrate existing conversations. The keys
 simply change, so conversations started under the old scope stop being
 continued and idle-expire on their own.
 
+### Decision: role resolution without the Server Members intent (2026-11-15)
+
+Phase A role mapping reads member roles WITHOUT the privileged Server
+Members intent. No privileged intent is required, and none will be asked
+for. Resolution order, implemented in `roles.py` and exposed to the router
+as `role_resolution_for` (and `role_ids_for`):
+
+1. Roles on the message's own member payload (`message.author.roles`) when
+   the author is a guild member carrying a role list.
+2. `guild.fetch_member(user_id)` on demand when the payload carries no
+   roles, cached for 5 minutes per guild and user so the REST call stays
+   rare.
+
+Rationale: the intent is a Developer Portal toggle that needs review for
+large apps and is one more setup step that can silently break mapping (the
+Message Content intent already needs a repair issue for exactly that
+failure mode). The REST fallback costs at most one call per user per guild
+per cache window, and only when the payload lacks roles; a private home
+server has few users, so the cost is trivial next to the setup and review
+burden of a privileged intent.
+
+Failure fails closed: unresolvable roles mean no role-based profile, never
+a guess. If role mapping is configured but a guild message's roles cannot
+be resolved, the router logs a warning and raises a repair issue (warning
+severity) saying role mapping may not work; the issue registry dedupes it
+per entry, and a later successful resolution clears it.
+
+Remainder: whether MESSAGE_CREATE partial member payloads actually carry
+roles on this bot's gateway setup is not verified here; that test needs the
+live server. If payloads turn out to carry no roles in practice, the fetch
+fallback still covers correctness at the cached REST cost above.
+
 ### Open questions
 
 - ~~Which agent should Luna run behind?~~ Decided: the bundled agent above (#36, #40).
 - (Original question) Tier 3 needs an agent that supports Home
   Assistant LLM APIs; Extended OpenAI Conversation does not.
-- Discord roles need the Server Members intent to read member roles
-  reliably. Proposed in #37 (open PR #65): no privileged intent; roles come
-  from the message's member payload first, with a cached `fetch_member`
-  fallback, and a repair issue if role mapping is configured but roles
-  cannot be resolved. Lands with phase A; the live-server check of
-  partial-member payloads stays open on #37.
+- ~~Discord roles need the Server Members intent to read member roles reliably.~~
+  Decided: no privileged intent; payload roles first, `fetch_member` on
+  demand with a brief cache. See the decision above (#37).
 - ~~Should profiles also restrict which conversation history a user can see
   in shared channels?~~ Decided (#38, merged in #64): guild channels keep one
   shared conversation by default; a `conversation_scope` option switches

@@ -478,10 +478,16 @@ class DiscordAssistClient(discord.Client):
 
         # Authorization fails closed, and is checked before claiming so an
         # unauthorized press never consumes someone else's button.
-        presser_id = getattr(getattr(interaction, "user", None), "id", None)
+        presser = getattr(interaction, "user", None)
+        presser_id = getattr(presser, "id", None)
+        roles = (
+            await self._resolve_roles(presser, getattr(interaction, "guild", None))
+            if presser is not None
+            else None
+        )
         authorized = (
             presser_id is not None
-            and self.router.ha_user_for(presser_id) is not None
+            and self._ha_user_for(presser_id, roles) is not None
             and record.allows(presser_id)
         )
         if not authorized:
@@ -592,7 +598,58 @@ class DiscordAssistClient(discord.Client):
         parent_id = channel.parent_id if isinstance(channel, discord.Thread) else None
         return is_dm, channel_id, parent_id
 
-    def interaction_allowed(self, interaction: discord.Interaction) -> bool:
+    def _client_guilds(self) -> list[Any]:
+        """Guilds the client is connected to (empty if uninitialized in tests)."""
+        try:
+            return list(self.guilds)
+        except Exception:  # noqa: BLE001 - uninitialized test client has no _connection
+            return []
+
+    async def _resolve_roles(self, author: Any, guild: Any) -> Any:
+        """Resolve member roles when the router supports async role resolution."""
+        resolve_fn = getattr(self.router, "role_resolution_for", None)
+        if inspect.iscoroutinefunction(resolve_fn):
+            guilds = self._client_guilds() if guild is None else None
+            return await resolve_fn(author=author, guild=guild, guilds=guilds)
+        return None
+
+    def _ha_user_for(self, discord_user_id: int, roles: Any = None) -> str | None:
+        if roles is not None:
+            return self.router.ha_user_for(discord_user_id, role_ids=roles)
+        return self.router.ha_user_for(discord_user_id)
+
+    def _should_respond(
+        self,
+        *,
+        is_dm: bool,
+        was_mentioned: bool,
+        channel_id: int,
+        author_id: int,
+        parent_id: int | None,
+        roles: Any = None,
+    ) -> bool:
+        kwargs: dict[str, Any] = {
+            "is_dm": is_dm,
+            "was_mentioned": was_mentioned,
+            "channel_id": channel_id,
+            "author_id": author_id,
+            "parent_id": parent_id,
+        }
+        if roles is not None:
+            kwargs["role_ids"] = roles
+        return self.router.should_respond(**kwargs)
+
+    async def async_interaction_allowed(self, interaction: discord.Interaction) -> bool:
+        """Async interaction gate that resolves member roles when configured."""
+        user = getattr(interaction, "user", None)
+        if user is None:
+            return False
+        roles = await self._resolve_roles(user, getattr(interaction, "guild", None))
+        return self.interaction_allowed(interaction, role_ids=roles)
+
+    def interaction_allowed(
+        self, interaction: discord.Interaction, *, role_ids: Any = None
+    ) -> bool:
         """The message gate for an interaction: listening rules and identity.
 
         An explicit invocation is at least as intentional as a mention, so
@@ -604,15 +661,16 @@ class DiscordAssistClient(discord.Client):
         if user is None or scope is None:
             return False
         is_dm, channel_id, parent_id = scope
-        if not self.router.should_respond(
+        if not self._should_respond(
             is_dm=is_dm,
             was_mentioned=True,
             channel_id=channel_id,
             author_id=user.id,
             parent_id=parent_id,
+            roles=role_ids,
         ):
             return False
-        return self.router.ha_user_for(user.id) is not None
+        return self._ha_user_for(user.id, role_ids) is not None
 
     def interaction_conversation_key(
         self, interaction: discord.Interaction
@@ -650,12 +708,18 @@ class DiscordAssistClient(discord.Client):
         Timeout and error outcomes edit the deferred response instead of
         leaving Discord showing a perpetual thinking indicator.
         """
-        if not self.interaction_allowed(interaction):
+        user = getattr(interaction, "user", None)
+        roles = (
+            await self._resolve_roles(user, getattr(interaction, "guild", None))
+            if user is not None
+            else None
+        )
+        if not self.interaction_allowed(interaction, role_ids=roles):
             await self.refuse_interaction(interaction)
             return
         async with acknowledged(interaction, thinking=True):
             try:
-                await self.handle_interaction(interaction, text=text)
+                await self.handle_interaction(interaction, text=text, roles=roles)
             except RateLimited as err:
                 # The interaction is already deferred, so it needs an answer;
                 # repeat refusals in the window get a bare one.
@@ -669,7 +733,11 @@ class DiscordAssistClient(discord.Client):
                 await self._edit_interaction_reply(interaction, ERROR_REPLY)
 
     async def handle_interaction(
-        self, interaction: discord.Interaction, *, text: str | None = None
+        self,
+        interaction: discord.Interaction,
+        *,
+        text: str | None = None,
+        roles: Any = None,
     ) -> None:
         """Handle an already-acknowledged interaction.
 
@@ -698,17 +766,21 @@ class DiscordAssistClient(discord.Client):
         if channel_id is None:
             return
 
+        if roles is None:
+            roles = await self._resolve_roles(user, getattr(interaction, "guild", None))
+
         is_dm = isinstance(channel, discord.DMChannel) or (
             getattr(interaction, "guild_id", None) is None
         )
         parent_id = channel.parent_id if isinstance(channel, discord.Thread) else None
         # An explicit invocation is at least as intentional as a mention.
-        if not self.router.should_respond(
+        if not self._should_respond(
             is_dm=is_dm,
             was_mentioned=True,
             channel_id=channel_id,
             author_id=user.id,
             parent_id=parent_id,
+            roles=roles,
         ):
             await self._edit_interaction_reply(interaction, UNAUTHORIZED_REPLY)
             return
@@ -722,12 +794,15 @@ class DiscordAssistClient(discord.Client):
             channel_id=channel_id,
             parent_id=parent_id,
         )
-        reply = await self.router.process(
-            text=text,
-            discord_user_id=user.id,
-            conversation_key=key,
-            where=where,
-        )
+        process_kwargs: dict[str, Any] = {
+            "text": text,
+            "discord_user_id": user.id,
+            "conversation_key": key,
+            "where": where,
+        }
+        if roles is not None:
+            process_kwargs["role_ids"] = roles
+        reply = await self.router.process(**process_kwargs)
         await self._edit_interaction_reply(interaction, reply or EMPTY_REPLY)
 
     async def _edit_interaction_reply(
@@ -772,12 +847,16 @@ class DiscordAssistClient(discord.Client):
             else None
         )
         was_mentioned = self.user in message.mentions
-        if not self.router.should_respond(
+        roles = await self._resolve_roles(
+            message.author, getattr(message, "guild", None)
+        )
+        if not self._should_respond(
             is_dm=is_dm,
             was_mentioned=was_mentioned,
             channel_id=message.channel.id,
             author_id=message.author.id,
             parent_id=parent_id,
+            roles=roles,
         ):
             return
 
@@ -820,7 +899,7 @@ class DiscordAssistClient(discord.Client):
         if command is not None:
             reply = ERROR_REPLY
             try:
-                reply = await self._notes_reply(message.author.id, command)
+                reply = await self._notes_reply(message.author.id, command, roles=roles)
             except Exception:  # noqa: BLE001 - never let the gateway die
                 _LOGGER.exception("Notes command failed")
             await self._send_reply(message, reply or EMPTY_REPLY)
@@ -832,7 +911,9 @@ class DiscordAssistClient(discord.Client):
         # reply text says.
         snapshot_query = parse_snapshot_command(text)
         if snapshot_query is not None:
-            result = await self._fetch_snapshot_result(message, snapshot_query)
+            result = await self._fetch_snapshot_result(
+                message, snapshot_query, roles=roles
+            )
             if result is not None:
                 await self._send_snapshot_reply(message, result)
             return
@@ -841,18 +922,20 @@ class DiscordAssistClient(discord.Client):
         show_me_query = parse_show_me_command(text)
         if show_me_query is not None:
             result = await self._fetch_snapshot_result(
-                message, show_me_query, exact_only=True
+                message, show_me_query, exact_only=True, roles=roles
             )
             if result is None:
                 return
             if result.matched:
                 await self._send_snapshot_reply(message, result)
                 return
-        self._fire_message_event(message, text=text, is_dm=is_dm)
+        self._fire_message_event(message, text=text, is_dm=is_dm, roles=roles)
         # A newer turn retires clarify buttons still pending for this
         # conversation, so an old question cannot be answered out of order.
         await self._retire_clarify(key)
-        reply, placeholder, follow_up = await self._answer(message, text, key, where)
+        reply, placeholder, follow_up = await self._answer(
+            message, text, key, where, roles=roles
+        )
         last = await self._deliver_reply(message, reply or EMPTY_REPLY, placeholder)
         if follow_up:
             await self._attach_clarify(
@@ -863,7 +946,12 @@ class DiscordAssistClient(discord.Client):
             )
 
     def _fire_message_event(
-        self, message: discord.Message, *, text: str, is_dm: bool
+        self,
+        message: discord.Message,
+        *,
+        text: str,
+        is_dm: bool,
+        roles: Any = None,
     ) -> None:
         """Fire ``discord_assist_message`` for one accepted message.
 
@@ -872,7 +960,7 @@ class DiscordAssistClient(discord.Client):
         event. The event carries the sender's HA identity as its context;
         without one, no event is fired at all.
         """
-        ha_user_id = self.router.ha_user_for(message.author.id)
+        ha_user_id = self._ha_user_for(message.author.id, roles)
         if ha_user_id is None:
             return
         # Discord ids are 64-bit snowflakes, beyond what the frontend can
@@ -896,11 +984,13 @@ class DiscordAssistClient(discord.Client):
             EVENT_MESSAGE, data, context=Context(user_id=ha_user_id)
         )
 
-    async def _notes_reply(self, author_id: int, command: tuple[str, str]) -> str:
+    async def _notes_reply(
+        self, author_id: int, command: tuple[str, str], *, roles: Any = None
+    ) -> str:
         """Answer a notes text command for one authorized Discord user."""
         # Fail closed, in depth: should_respond already gated the message,
         # but a note must never be stored for someone with no HA identity.
-        if self.router.ha_user_for(author_id) is None:
+        if self._ha_user_for(author_id, roles) is None:
             return "You are not authorized to use standing preferences."
         store = getattr(self.router, "notes_store", None)
         if store is None:
@@ -1176,13 +1266,17 @@ class DiscordAssistClient(discord.Client):
             parent_id=payload.get("parent_id"),
         )
         follow_up = False
+        roles = await self._resolve_roles(user, getattr(interaction, "guild", None))
+        process_kwargs: dict[str, Any] = {
+            "text": payload["answer"],
+            "discord_user_id": user.id,
+            "conversation_key": key,
+            "where": where,
+        }
+        if roles is not None:
+            process_kwargs["role_ids"] = roles
         try:
-            detailed = await self._process_detailed(
-                text=payload["answer"],
-                discord_user_id=user.id,
-                conversation_key=key,
-                where=where,
-            )
+            detailed = await self._process_detailed(**process_kwargs)
             reply = detailed.speech or EMPTY_REPLY
             follow_up = needs_clarify_buttons(
                 detailed.speech,
@@ -1217,7 +1311,12 @@ class DiscordAssistClient(discord.Client):
         return ButtonOutcome(retire=True)
 
     async def _fetch_snapshot_result(
-        self, message: discord.Message, query: str, *, exact_only: bool = False
+        self,
+        message: discord.Message,
+        query: str,
+        *,
+        exact_only: bool = False,
+        roles: Any = None,
     ) -> SnapshotResult | None:
         """Run the snapshot fetch with the capped typing indicator.
 
@@ -1225,10 +1324,15 @@ class DiscordAssistClient(discord.Client):
         stay silent, exactly like an unauthorized agent request.
         """
         typing_task = asyncio.create_task(_bounded_typing(message.channel))
+        kwargs: dict[str, Any] = {
+            "query": query,
+            "discord_user_id": message.author.id,
+            "exact_only": exact_only,
+        }
+        if roles is not None:
+            kwargs["role_ids"] = roles
         try:
-            return await self.router.process_snapshot(
-                query=query, discord_user_id=message.author.id, exact_only=exact_only
-            )
+            return await self.router.process_snapshot(**kwargs)
         except PermissionError:
             # should_respond already gated this, but fail closed if the
             # mapping changed between the check and here: stay silent.
@@ -1262,7 +1366,13 @@ class DiscordAssistClient(discord.Client):
             )
 
     async def _answer(
-        self, message: discord.Message, text: str, key: str, where: MessageContext
+        self,
+        message: discord.Message,
+        text: str,
+        key: str,
+        where: MessageContext,
+        *,
+        roles: Any = None,
     ) -> tuple[str, discord.Message | None, bool]:
         """Process the message with a capped typing indicator and a placeholder.
 
@@ -1276,15 +1386,16 @@ class DiscordAssistClient(discord.Client):
         those paths can edit the placeholder too.
         """
         typing_task = asyncio.create_task(_bounded_typing(message.channel))
-        task = asyncio.create_task(
-            self._process_detailed(
-                text=text,
-                discord_user_id=message.author.id,
-                conversation_key=key,
-                where=where,
-                rate_checked=True,
-            )
-        )
+        process_kwargs: dict[str, Any] = {
+            "text": text,
+            "discord_user_id": message.author.id,
+            "conversation_key": key,
+            "where": where,
+            "rate_checked": True,
+        }
+        if roles is not None:
+            process_kwargs["role_ids"] = roles
+        task = asyncio.create_task(self._process_detailed(**process_kwargs))
         placeholder: discord.Message | None = None
         try:
             done, _ = await asyncio.wait({task}, timeout=self.placeholder_delay)

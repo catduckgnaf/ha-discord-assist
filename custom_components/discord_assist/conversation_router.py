@@ -5,15 +5,18 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import timedelta
+from typing import Any
 
 from homeassistant.components.conversation import ConversationResult, async_converse
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.intent import IntentResponseErrorCode, IntentResponseType
 from homeassistant.util import dt as dt_util
 
@@ -36,6 +39,7 @@ from .const import (
     CONF_RATE_LIMIT_PER_MINUTE,
     CONF_RESPOND_DMS,
     CONF_RESPOND_MENTIONS,
+    CONF_ROLE_MAP,
     CONF_ROOM_MAP,
     CONF_SPEAKER_CONTEXT,
     CONF_TIMER_MENTION,
@@ -54,7 +58,10 @@ from .const import (
     DEFAULT_RESPOND_MENTIONS,
     DEFAULT_SPEAKER_CONTEXT,
     DEFAULT_TIMER_MENTION,
+    DOMAIN,
+    ISSUE_ROLE_RESOLUTION,
     LOCAL_AGENT_ID,
+    issue_id,
 )
 from .conversation_cache import (
     ConversationCache,
@@ -63,6 +70,7 @@ from .conversation_cache import (
     TurnLocks,
 )
 from .notes import NotesStore
+from .roles import RoleResolution, RoleResolver
 from .snapshot import SnapshotResult, fetch_snapshot
 from .timers import TimerOrigin, TimerTracker
 
@@ -247,6 +255,9 @@ class ConversationRouter:
     channel_idle_minutes: dict[int, int] = field(default_factory=dict)
     agent_map_user: dict[int, str] = field(default_factory=dict)
     agent_map_channel: dict[int, str] = field(default_factory=dict)
+    role_map: dict[int, str] = field(default_factory=dict)
+    entry_id: str | None = None
+    role_resolver: RoleResolver = field(default_factory=RoleResolver)
     speaker_context: bool = DEFAULT_SPEAKER_CONTEXT
     prefer_local: bool = DEFAULT_PREFER_LOCAL
     agent_timeout: float = DEFAULT_AGENT_TIMEOUT
@@ -266,6 +277,8 @@ class ConversationRouter:
     notes_store: NotesStore | None = None
     config_entry_id: str | None = None
     event_exclude_text: bool = DEFAULT_EVENT_EXCLUDE_TEXT
+    # None means "not yet synced with the issue registry since setup/reload".
+    _role_issue_reported: bool | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.rate_limiter is None:
@@ -276,21 +289,108 @@ class ConversationRouter:
     @property
     def has_authorized_users(self) -> bool:
         """Whether anyone at all can talk to the bot with this configuration."""
-        return bool(self.user_map) or (
-            bool(self.allowlist) and self.fallback_user is not None
+        return (
+            bool(self.user_map)
+            or any(bool(v) for v in self.role_map.values())
+            or (bool(self.allowlist) and self.fallback_user is not None)
         )
 
-    def ha_user_for(self, discord_user_id: int) -> str | None:
+    @property
+    def role_mapping_configured(self) -> bool:
+        """Whether any Discord role is mapped to an HA user in the options."""
+        return bool(self.role_map)
+
+    def _pick_role_user_in_guild(
+        self, pairs: tuple[tuple[int, int], ...]
+    ) -> tuple[bool, str | None]:
+        """Resolve ``role_map`` within one guild (highest wins, ties fail closed)."""
+        matched = [
+            (rid, pos, ha_user)
+            for rid, pos in pairs
+            if (ha_user := self.role_map.get(rid))
+        ]
+        if not matched:
+            return False, None
+        max_pos = max(pos for _, pos, _ in matched)
+        top_users = {ha_user for _, pos, ha_user in matched if pos == max_pos}
+        if len(top_users) > 1:
+            _LOGGER.warning(
+                "Refusing request: user has tied mapped Discord roles at position "
+                "%s pointing to different Home Assistant users",
+                max_pos,
+            )
+            return True, None
+        return True, next(iter(top_users))
+
+    def _role_ha_user(
+        self, role_ids: Iterable[int] | RoleResolution | None
+    ) -> tuple[bool, str | None]:
+        """Resolve ``role_map`` for ``role_ids``, returning ``(matched, ha_user)``.
+
+        Within one guild, the highest Discord role position wins (ties fail
+        closed). Across multiple guilds (e.g. DMs), role positions belong to
+        separate guild hierarchies so they are not compared across guilds: if
+        all guilds with mapped roles agree on one HA user, that user wins; if
+        different guilds resolve to different HA users, fail closed.
+        """
+        if not role_ids or not self.role_map:
+            return False, None
+        if isinstance(role_ids, RoleResolution):
+            if not role_ids.resolved:
+                return True, None
+            if role_ids.guild_role_positions:
+                guild_groups = role_ids.guild_role_positions
+            else:
+                flat = role_ids.role_positions or tuple(
+                    (rid, 0) for rid in role_ids.role_ids
+                )
+                guild_groups = (flat,) if flat else ()
+        else:
+            guild_groups = (tuple((rid, 0) for rid in role_ids),)
+
+        resolved_users: set[str] = set()
+        saw_match = False
+        for pairs in guild_groups:
+            matched, ha_user = self._pick_role_user_in_guild(pairs)
+            if not matched:
+                continue
+            saw_match = True
+            if ha_user is None:
+                return True, None
+            resolved_users.add(ha_user)
+        if not saw_match:
+            return False, None
+        if len(resolved_users) > 1:
+            _LOGGER.warning(
+                "Refusing DM request: user has mapped Discord roles across multiple "
+                "guilds pointing to different Home Assistant users"
+            )
+            return True, None
+        return True, next(iter(resolved_users))
+
+    def ha_user_for(
+        self,
+        discord_user_id: int,
+        role_ids: Iterable[int] | RoleResolution | None = None,
+    ) -> str | None:
         """HA user a Discord user acts as, or None if they may not use the bot.
 
         Fails closed: a Discord user must be mapped or allowlisted, and must
         resolve to a real HA user. Nobody ever gets an identity-less Context,
         which Home Assistant treats as unrestricted.
+
+        Resolution order: an explicit user mapping beats a role mapping
+        (``role_ids`` from :meth:`role_resolution_for`), which beats the
+        allowlist-plus-fallback path.
         """
-        if (
-            discord_user_id not in self.user_map
-            and discord_user_id not in self.allowlist
-        ):
+        if discord_user_id in self.user_map:
+            return resolve_ha_user_id(
+                self.user_map, self.fallback_user, discord_user_id
+            )
+        matched_role, role_user = self._role_ha_user(role_ids)
+        if matched_role:
+            return role_user
+        if discord_user_id not in self.allowlist:
             return None
         return resolve_ha_user_id(self.user_map, self.fallback_user, discord_user_id)
 
@@ -312,6 +412,66 @@ class ConversationRouter:
             if candidate is not None and candidate in self.channel_idle_minutes:
                 return timedelta(minutes=self.channel_idle_minutes[candidate])
         return None
+
+    async def role_resolution_for(
+        self,
+        *,
+        author: Any,
+        guild: Any,
+        guilds: Iterable[Any] | None = None,
+    ) -> RoleResolution:
+        """Resolve member roles and maintain the role-resolution repair issue."""
+        if not self.role_mapping_configured:
+            if self._role_issue_reported is not False:
+                self._set_role_issue(False)
+            return RoleResolution(role_ids=frozenset(), resolved=True)
+        resolution = await self.role_resolver.resolve(
+            author=author, guild=guild, guilds=guilds
+        )
+        if resolution.resolved:
+            if self._role_issue_reported is not False:
+                self._set_role_issue(False)
+        else:
+            _LOGGER.warning(
+                "Role mapping is configured but roles could not be resolved "
+                "for Discord user %s; role-based mapping will not apply",
+                author.id,
+            )
+            self._set_role_issue(True)
+        return resolution
+
+    async def role_ids_for(
+        self,
+        *,
+        author: Any,
+        guild: Any,
+        guilds: Iterable[Any] | None = None,
+    ) -> frozenset[int]:
+        """Role ids for a message author, resolved per the #37 decision."""
+        resolution = await self.role_resolution_for(
+            author=author, guild=guild, guilds=guilds
+        )
+        return resolution.role_ids
+
+    def _set_role_issue(self, active: bool) -> None:
+        """Raise or clear this entry's role-resolution repair issue."""
+        if self.entry_id is None:
+            self._role_issue_reported = active
+            return
+        if active:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                issue_id(ISSUE_ROLE_RESOLUTION, self.entry_id),
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=ISSUE_ROLE_RESOLUTION,
+            )
+        else:
+            ir.async_delete_issue(
+                self.hass, DOMAIN, issue_id(ISSUE_ROLE_RESOLUTION, self.entry_id)
+            )
+        self._role_issue_reported = active
 
     def device_for(self, channel_id: int | None, parent_id: int | None) -> str | None:
         """Device a channel's requests are sent as.
@@ -355,8 +515,9 @@ class ConversationRouter:
         channel_id: int,
         author_id: int,
         parent_id: int | None = None,
+        role_ids: Iterable[int] | RoleResolution | None = None,
     ) -> bool:
-        if self.ha_user_for(author_id) is None:
+        if self.ha_user_for(author_id, role_ids=role_ids) is None:
             return False
         if is_dm:
             return self.respond_dms
@@ -407,6 +568,7 @@ class ConversationRouter:
         conversation_key: str,
         where: MessageContext | None = None,
         rate_checked: bool = False,
+        role_ids: Iterable[int] | RoleResolution | None = None,
     ) -> str:
         """Run one authorized turn and return only its speech."""
         detailed = await self.process_detailed(
@@ -415,6 +577,7 @@ class ConversationRouter:
             conversation_key=conversation_key,
             where=where,
             rate_checked=rate_checked,
+            role_ids=role_ids,
         )
         return detailed.speech
 
@@ -426,6 +589,7 @@ class ConversationRouter:
         conversation_key: str,
         where: MessageContext | None = None,
         rate_checked: bool = False,
+        role_ids: Iterable[int] | RoleResolution | None = None,
     ) -> DetailedReply:
         """Run one authorized turn through the conversation agent.
 
@@ -433,7 +597,7 @@ class ConversationRouter:
         request's rate-limit token (the message path throttles before it
         starts typing); otherwise the limit is enforced here.
         """
-        ha_user_id = self.ha_user_for(discord_user_id)
+        ha_user_id = self.ha_user_for(discord_user_id, role_ids=role_ids)
         if ha_user_id is None:
             raise PermissionError(f"Discord user {discord_user_id} is not authorized")
         if not rate_checked:
@@ -479,7 +643,12 @@ class ConversationRouter:
                 raise AgentTimeout from err
 
     async def process_snapshot(
-        self, *, query: str, discord_user_id: int, exact_only: bool = False
+        self,
+        *,
+        query: str,
+        discord_user_id: int,
+        exact_only: bool = False,
+        role_ids: Iterable[int] | RoleResolution | None = None,
     ) -> SnapshotResult:
         """Fetch a camera snapshot for an authorized Discord user.
 
@@ -488,7 +657,7 @@ class ConversationRouter:
         for an exposed camera the mapped HA user may read. Fails closed
         exactly like process(): no HA user, no snapshot.
         """
-        ha_user_id = self.ha_user_for(discord_user_id)
+        ha_user_id = self.ha_user_for(discord_user_id, role_ids=role_ids)
         if ha_user_id is None:
             raise PermissionError(f"Discord user {discord_user_id} is not authorized")
         user = await self.hass.auth.async_get_user(ha_user_id)
@@ -644,6 +813,8 @@ class ConversationRouter:
             agent_map_channel=_coerce_int_keys(
                 opts.get(CONF_AGENT_MAP_CHANNEL), "agent channel id"
             ),
+            role_map=_coerce_int_keys(opts.get(CONF_ROLE_MAP), "Discord role id"),
+            entry_id=getattr(entry, "entry_id", None),
             speaker_context=opts.get(CONF_SPEAKER_CONTEXT, DEFAULT_SPEAKER_CONTEXT),
             prefer_local=opts.get(CONF_PREFER_LOCAL, DEFAULT_PREFER_LOCAL),
             agent_timeout=float(opts.get(CONF_AGENT_TIMEOUT, DEFAULT_AGENT_TIMEOUT)),

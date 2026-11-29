@@ -135,7 +135,18 @@ def make_action_handler(
             )
         user = interaction.user
         # The dispatcher only runs handlers for pressers with an identity.
-        ha_user_id = client.router.ha_user_for(user.id)
+        resolve_fn = getattr(client, "_resolve_roles", None)
+        roles = (
+            await resolve_fn(user, getattr(interaction, "guild", None))
+            if callable(resolve_fn)
+            else None
+        )
+        ha_user_fn = getattr(client, "_ha_user_for", None)
+        ha_user_id = (
+            ha_user_fn(user.id, roles)
+            if callable(ha_user_fn)
+            else client.router.ha_user_for(user.id)
+        )
         message = getattr(interaction, "message", None)
         channel_id = getattr(interaction, "channel_id", None) or getattr(
             getattr(message, "channel", None), "id", None

@@ -133,9 +133,30 @@ def build_command_tree(client: DiscordAssistClient) -> app_commands.CommandTree:
 
     tree = app_commands.CommandTree(client)
 
+    async def _interaction_ha_user(interaction: discord.Interaction) -> str | None:
+        user = getattr(interaction, "user", None)
+        if user is None:
+            return None
+        resolve_fn = getattr(client, "_resolve_roles", None)
+        roles = (
+            await resolve_fn(user, getattr(interaction, "guild", None))
+            if callable(resolve_fn)
+            else None
+        )
+        ha_user_fn = getattr(client, "_ha_user_for", None)
+        if callable(ha_user_fn):
+            return ha_user_fn(user.id, roles)
+        return client.router.ha_user_for(user.id)
+
     async def gate(interaction: discord.Interaction) -> bool:
         """Refuse ephemerally, before any acknowledgement, if not allowed."""
-        if client.interaction_allowed(interaction):
+        async_allowed = getattr(client, "async_interaction_allowed", None)
+        allowed = (
+            await async_allowed(interaction)
+            if callable(async_allowed)
+            else client.interaction_allowed(interaction)
+        )
+        if allowed:
             return True
         await client.refuse_interaction(interaction)
         return False
@@ -153,7 +174,7 @@ def build_command_tree(client: DiscordAssistClient) -> app_commands.CommandTree:
         if not await gate(interaction):
             return
         async with acknowledged(interaction, thinking=True, ephemeral=True):
-            ha_user_id = client.router.ha_user_for(interaction.user.id)
+            ha_user_id = await _interaction_ha_user(interaction)
             user = await _ha_user(client.hass, ha_user_id) if ha_user_id else None
             entity_id = entity.strip()
             # Read as the mapped user, and only what Assist may see: an
@@ -171,9 +192,15 @@ def build_command_tree(client: DiscordAssistClient) -> app_commands.CommandTree:
     ) -> list[app_commands.Choice[str]]:
         # Autocomplete cannot be refused with a message; an unauthorized
         # user simply gets no suggestions, never a list of entity ids.
-        if not client.interaction_allowed(interaction):
+        async_allowed = getattr(client, "async_interaction_allowed", None)
+        allowed = (
+            await async_allowed(interaction)
+            if callable(async_allowed)
+            else client.interaction_allowed(interaction)
+        )
+        if not allowed:
             return []
-        ha_user_id = client.router.ha_user_for(interaction.user.id)
+        ha_user_id = await _interaction_ha_user(interaction)
         user = await _ha_user(client.hass, ha_user_id) if ha_user_id else None
         if user is None:
             return []
@@ -222,7 +249,7 @@ def build_command_tree(client: DiscordAssistClient) -> app_commands.CommandTree:
         if not await gate(interaction):
             return
         async with acknowledged(interaction, thinking=True, ephemeral=True):
-            ha_user_id = client.router.ha_user_for(interaction.user.id)
+            ha_user_id = await _interaction_ha_user(interaction)
             user = await _ha_user(client.hass, ha_user_id) if ha_user_id else None
             name = getattr(user, "name", None) if user is not None else None
             if name:
