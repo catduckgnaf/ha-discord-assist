@@ -63,8 +63,12 @@
   "options": {
     "error": {
       "invalid_user_id": "That is not a valid Discord user ID (digits only).",
+      "invalid_role_id": "That is not a valid Discord role ID (digits only).",
       "invalid_channel_id": "That is not a valid Discord channel ID (digits only).",
-      "invalid_idle_minutes": "Idle minutes must be a whole number between 1 and 240."
+      "invalid_idle_minutes": "Idle minutes must be a whole number between 1 and 240.",
+      "invalid_profile": "That profile does not exist.",
+      "profile_exists": "A profile with that name already exists.",
+      "invalid_quiet_hours": "Quiet hours must be HH:MM-HH:MM on a 24-hour clock, for example 21:00-07:00."
     },
     "step": {
       "init": {
@@ -81,7 +85,12 @@
           "remove_agent_user": "Remove a per-user agent",
           "add_agent_channel": "Use a specific agent in a channel",
           "remove_agent_channel": "Remove a per-channel agent",
-          "remove_note": "View and remove standing preferences (notes)"
+          "remove_note": "View and remove standing preferences (notes)",
+          "add_profile": "Add an access profile",
+          "edit_profile": "Edit an access profile",
+          "remove_profile": "Remove an access profile",
+          "add_profile_map": "Assign a profile to a user or role",
+          "remove_profile_map": "Remove a profile assignment"
         }
       },
       "settings": {
@@ -182,6 +191,65 @@
         "data": {
           "note_key": "Note to remove"
         }
+      },
+      "add_profile": {
+        "title": "Add access profile",
+        "description": "Leave the Home Assistant user blank to make a deny profile: anyone assigned to it is ignored, and a deny assignment beats any allow assignment. Areas, domains and confirm domains are stored now and enforced in a later phase.",
+        "data": {
+          "name": "Profile name",
+          "ha_user": "Home Assistant user (blank = deny profile)",
+          "channels": "Allowed Discord channel IDs (comma separated, blank = all listened channels)",
+          "dms": "Allow direct messages (when global DMs are enabled)",
+          "quiet_hours": "Quiet hours, for example 21:00-07:00 (blank = none)",
+          "rate_limit": "Maximum requests per minute (blank = no limit)",
+          "agent": "Conversation agent for this profile (blank = default agent)",
+          "areas": "Areas (comma separated, stored for a later phase)",
+          "domains": "Domains (comma separated, stored for a later phase)",
+          "confirm": "Confirm domains (comma separated, stored for a later phase)"
+        }
+      },
+      "edit_profile": {
+        "title": "Choose an access profile to edit",
+        "data": {
+          "name": "Profile name"
+        }
+      },
+      "edit_profile_details": {
+        "title": "Edit access profile",
+        "description": "Existing values are prefilled. Clear the Home Assistant user to make this a deny profile.",
+        "data": {
+          "ha_user": "Home Assistant user (blank = deny profile)",
+          "channels": "Allowed Discord channel IDs (comma separated, blank = all listened channels)",
+          "dms": "Allow direct messages (when global DMs are enabled)",
+          "quiet_hours": "Quiet hours, for example 21:00-07:00 (blank = none)",
+          "rate_limit": "Maximum requests per minute (blank = no limit)",
+          "agent": "Conversation agent for this profile (blank = default agent)",
+          "areas": "Areas (comma separated, stored for a later phase)",
+          "domains": "Domains (comma separated, stored for a later phase)",
+          "confirm": "Confirm domains (comma separated, stored for a later phase)"
+        }
+      },
+      "remove_profile": {
+        "title": "Remove access profile",
+        "data": {
+          "name": "Profile name"
+        }
+      },
+      "add_profile_map": {
+        "title": "Assign a profile",
+        "description": "Assign a profile to a Discord user ID or a Discord role ID. A user assignment beats a role assignment; a deny profile beats any allow profile.",
+        "data": {
+          "kind": "Assign by",
+          "target_id": "Discord user or role ID",
+          "profile": "Profile"
+        }
+      },
+      "remove_profile_map": {
+        "title": "Remove a profile assignment",
+        "data": {
+          "kind": "Assigned by",
+          "target_id": "Discord user or role ID"
+        }
       }
     },
     "abort": {
@@ -189,7 +257,8 @@
       "no_channel_idle": "No channels have a per-channel idle reset.",
       "no_user_agents": "No Discord users have their own agent.",
       "no_channel_agents": "No channels have their own agent.",
-      "no_notes": "No standing preferences are saved yet."
+      "no_notes": "No standing preferences are saved yet.",
+      "no_profiles": "No access profiles are defined yet."
     }
   },
   "services": {

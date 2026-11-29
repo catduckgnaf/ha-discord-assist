@@ -480,6 +480,8 @@ class DiscordAssistClient(discord.Client):
         # unauthorized press never consumes someone else's button.
         presser = getattr(interaction, "user", None)
         presser_id = getattr(presser, "id", None)
+        scope = self._interaction_scope(interaction)
+        is_dm = scope[0] if scope is not None else None
         roles = (
             await self._resolve_roles(presser, getattr(interaction, "guild", None))
             if presser is not None
@@ -487,7 +489,7 @@ class DiscordAssistClient(discord.Client):
         )
         authorized = (
             presser_id is not None
-            and self._ha_user_for(presser_id, roles) is not None
+            and self._ha_user_for(presser_id, roles, is_dm=is_dm) is not None
             and record.allows(presser_id)
         )
         if not authorized:
@@ -613,10 +615,25 @@ class DiscordAssistClient(discord.Client):
             return await resolve_fn(author=author, guild=guild, guilds=guilds)
         return None
 
-    def _ha_user_for(self, discord_user_id: int, roles: Any = None) -> str | None:
+    def _has_real_gate(self) -> bool:
+        """Whether the router exposes the unified resolve/gate contract."""
+        return isinstance(self.router, ConversationRouter) or callable(
+            getattr(type(self.router), "gate", None)
+        )
+
+    def _ha_user_for(
+        self,
+        discord_user_id: int,
+        roles: Any = None,
+        *,
+        is_dm: bool | None = None,
+    ) -> str | None:
+        kwargs: dict[str, Any] = {}
         if roles is not None:
-            return self.router.ha_user_for(discord_user_id, role_ids=roles)
-        return self.router.ha_user_for(discord_user_id)
+            kwargs["role_ids"] = roles
+        if is_dm is not None and self._has_real_gate():
+            kwargs["is_dm"] = is_dm
+        return self.router.ha_user_for(discord_user_id, **kwargs)
 
     def _should_respond(
         self,
@@ -640,11 +657,33 @@ class DiscordAssistClient(discord.Client):
         return self.router.should_respond(**kwargs)
 
     async def async_interaction_allowed(self, interaction: discord.Interaction) -> bool:
-        """Async interaction gate that resolves member roles when configured."""
+        """Async interaction gate that resolves member roles and audits blocks."""
         user = getattr(interaction, "user", None)
-        if user is None:
+        scope = self._interaction_scope(interaction)
+        if user is None or scope is None:
             return False
         roles = await self._resolve_roles(user, getattr(interaction, "guild", None))
+        if self._has_real_gate():
+            is_dm, channel_id, parent_id = scope
+            channel = getattr(interaction, "channel", None)
+            where = MessageContext(
+                display_name=getattr(user, "display_name", None),
+                channel_name=None if is_dm else getattr(channel, "name", None),
+                channel_id=channel_id,
+                parent_id=parent_id,
+            )
+            return self.router.gate(
+                discord_user_id=user.id,
+                channel_id=channel_id,
+                parent_id=parent_id,
+                is_dm=is_dm,
+                was_mentioned=True,
+                role_ids=roles,
+                where=where,
+                check_listening=True,
+                consume_rate=False,
+                audit_blocked=True,
+            ).allowed
         return self.interaction_allowed(interaction, role_ids=roles)
 
     def interaction_allowed(
@@ -670,7 +709,36 @@ class DiscordAssistClient(discord.Client):
             roles=role_ids,
         ):
             return False
-        return self._ha_user_for(user.id, role_ids) is not None
+        return self._ha_user_for(user.id, role_ids, is_dm=is_dm) is not None
+
+    async def async_interaction_conversation_key(
+        self, interaction: discord.Interaction
+    ) -> str | None:
+        """Conversation key for an interaction, carrying resolved profile agent."""
+        scope = self._interaction_scope(interaction)
+        if scope is None:
+            return None
+        is_dm, channel_id, parent_id = scope
+        user = getattr(interaction, "user", None)
+        roles = (
+            await self._resolve_roles(user, getattr(interaction, "guild", None))
+            if user is not None
+            else None
+        )
+        if self._has_real_gate():
+            return self.router.resolve(
+                discord_user_id=interaction.user.id,
+                channel_id=channel_id,
+                parent_id=parent_id,
+                is_dm=is_dm,
+                role_ids=roles,
+            ).conversation_key
+        return self.router.conversation_key(
+            is_dm=is_dm,
+            channel_id=channel_id,
+            author_id=interaction.user.id,
+            parent_id=parent_id,
+        )
 
     def interaction_conversation_key(
         self, interaction: discord.Interaction
@@ -714,7 +782,12 @@ class DiscordAssistClient(discord.Client):
             if user is not None
             else None
         )
-        if not self.interaction_allowed(interaction, role_ids=roles):
+        allowed = (
+            await self.async_interaction_allowed(interaction)
+            if self._has_real_gate()
+            else self.interaction_allowed(interaction, role_ids=roles)
+        )
+        if not allowed:
             await self.refuse_interaction(interaction)
             return
         async with acknowledged(interaction, thinking=True):
@@ -773,27 +846,52 @@ class DiscordAssistClient(discord.Client):
             getattr(interaction, "guild_id", None) is None
         )
         parent_id = channel.parent_id if isinstance(channel, discord.Thread) else None
-        # An explicit invocation is at least as intentional as a mention.
-        if not self._should_respond(
-            is_dm=is_dm,
-            was_mentioned=True,
-            channel_id=channel_id,
-            author_id=user.id,
-            parent_id=parent_id,
-            roles=roles,
-        ):
-            await self._edit_interaction_reply(interaction, UNAUTHORIZED_REPLY)
-            return
-
-        key = self.router.conversation_key(
-            is_dm=is_dm, channel_id=channel_id, author_id=user.id, parent_id=parent_id
-        )
         where = MessageContext(
             display_name=getattr(user, "display_name", None),
             channel_name=None if is_dm else getattr(channel, "name", None),
             channel_id=channel_id,
             parent_id=parent_id,
         )
+        if self._has_real_gate():
+            gate_res = self.router.gate(
+                discord_user_id=user.id,
+                channel_id=channel_id,
+                parent_id=parent_id,
+                is_dm=is_dm,
+                was_mentioned=True,
+                role_ids=roles,
+                where=where,
+                check_listening=True,
+                consume_rate=False,
+                audit_blocked=True,
+            )
+            if not gate_res.allowed:
+                await self._edit_interaction_reply(interaction, UNAUTHORIZED_REPLY)
+                return
+            key = gate_res.resolved.conversation_key or self.router.conversation_key(
+                is_dm=is_dm,
+                channel_id=channel_id,
+                author_id=user.id,
+                parent_id=parent_id,
+            )
+        else:
+            # An explicit invocation is at least as intentional as a mention.
+            if not self._should_respond(
+                is_dm=is_dm,
+                was_mentioned=True,
+                channel_id=channel_id,
+                author_id=user.id,
+                parent_id=parent_id,
+                roles=roles,
+            ):
+                await self._edit_interaction_reply(interaction, UNAUTHORIZED_REPLY)
+                return
+            key = self.router.conversation_key(
+                is_dm=is_dm,
+                channel_id=channel_id,
+                author_id=user.id,
+                parent_id=parent_id,
+            )
         process_kwargs: dict[str, Any] = {
             "text": text,
             "discord_user_id": user.id,
@@ -802,6 +900,8 @@ class DiscordAssistClient(discord.Client):
         }
         if roles is not None:
             process_kwargs["role_ids"] = roles
+        if self._has_real_gate():
+            process_kwargs["is_dm"] = is_dm
         reply = await self.router.process(**process_kwargs)
         await self._edit_interaction_reply(interaction, reply or EMPTY_REPLY)
 
@@ -847,59 +947,94 @@ class DiscordAssistClient(discord.Client):
             else None
         )
         was_mentioned = self.user in message.mentions
+        text = strip_self_mention(message.content, self.user.id)
         roles = await self._resolve_roles(
             message.author, getattr(message, "guild", None)
         )
-        if not self._should_respond(
-            is_dm=is_dm,
-            was_mentioned=was_mentioned,
-            channel_id=message.channel.id,
-            author_id=message.author.id,
-            parent_id=parent_id,
-            roles=roles,
-        ):
-            return
-
-        text = strip_self_mention(message.content, self.user.id)
-        if not text:
-            return
-
-        # The key carries the resolved agent: a conversation_id belongs to
-        # the agent that created it, so a different agent must not reuse it.
-        key = self.router.conversation_key(
-            is_dm=is_dm,
-            channel_id=message.channel.id,
-            author_id=message.author.id,
-            parent_id=parent_id,
-        )
-        if is_reset_command(text):
-            # Only reachable by authorized users: should_respond above has
-            # already turned everyone else away, like any other message.
-            await self.router.reset_conversation(key)
-            await self._send_reply(message, RESET_REPLY)
-            return
         where = MessageContext(
             display_name=getattr(message.author, "display_name", None),
             channel_name=None if is_dm else getattr(message.channel, "name", None),
             channel_id=message.channel.id,
             parent_id=parent_id,
         )
+        if self._has_real_gate():
+            gate_res = self.router.gate(
+                discord_user_id=message.author.id,
+                channel_id=message.channel.id,
+                parent_id=parent_id,
+                is_dm=is_dm,
+                was_mentioned=was_mentioned,
+                role_ids=roles,
+                where=where,
+                check_listening=True,
+                consume_rate=False,
+                audit_blocked=bool(text),
+            )
+            if not gate_res.allowed:
+                return
+            if not text:
+                return
+            key = gate_res.resolved.conversation_key or self.router.conversation_key(
+                is_dm=is_dm,
+                channel_id=message.channel.id,
+                author_id=message.author.id,
+                parent_id=parent_id,
+            )
+        else:
+            if not self._should_respond(
+                is_dm=is_dm,
+                was_mentioned=was_mentioned,
+                channel_id=message.channel.id,
+                author_id=message.author.id,
+                parent_id=parent_id,
+                roles=roles,
+            ):
+                return
+            if not text:
+                return
+            # The key carries the resolved agent: a conversation_id belongs to
+            # the agent that created it, so a different agent must not reuse it.
+            key = self.router.conversation_key(
+                is_dm=is_dm,
+                channel_id=message.channel.id,
+                author_id=message.author.id,
+                parent_id=parent_id,
+            )
+        if is_reset_command(text):
+            # Only reachable by authorized users: gate above has
+            # already turned everyone else away, like any other message.
+            await self.router.reset_conversation(key)
+            await self._send_reply(message, RESET_REPLY)
+            return
         # Throttle before typing, the placeholder or any agent work, so a
         # refused request costs nothing: one "Slow down" notice per
         # throttle window, then silence.
         decision = self.router.check_rate_limit(message.author.id)
         if not decision.allowed:
+            if self._has_real_gate():
+                profile = gate_res.resolved.profile
+                ha_user = gate_res.resolved.ha_user_id
+                self.router._audit(
+                    discord_user_id=message.author.id,
+                    profile=profile,
+                    where=where,
+                    agent_id=gate_res.resolved.agent_id,
+                    outcome="rate_limit",
+                    context=Context(user_id=ha_user) if ha_user else None,
+                )
             if decision.should_notify:
                 await self._send_reply(message, RATE_LIMIT_REPLY)
             return
         # Notes text commands are handled here and never reach the agent.
-        # Reaching this point means should_respond already authorized the
-        # author; _notes_reply double-checks before mutating anything.
+        # Reaching this point means the gate already authorized the author;
+        # _notes_reply double-checks before mutating anything.
         command = parse_notes_command(text)
         if command is not None:
             reply = ERROR_REPLY
             try:
-                reply = await self._notes_reply(message.author.id, command, roles=roles)
+                reply = await self._notes_reply(
+                    message.author.id, command, roles=roles, is_dm=is_dm
+                )
             except Exception:  # noqa: BLE001 - never let the gateway die
                 _LOGGER.exception("Notes command failed")
             await self._send_reply(message, reply or EMPTY_REPLY)
@@ -912,7 +1047,7 @@ class DiscordAssistClient(discord.Client):
         snapshot_query = parse_snapshot_command(text)
         if snapshot_query is not None:
             result = await self._fetch_snapshot_result(
-                message, snapshot_query, roles=roles
+                message, snapshot_query, roles=roles, is_dm=is_dm
             )
             if result is not None:
                 await self._send_snapshot_reply(message, result)
@@ -922,7 +1057,7 @@ class DiscordAssistClient(discord.Client):
         show_me_query = parse_show_me_command(text)
         if show_me_query is not None:
             result = await self._fetch_snapshot_result(
-                message, show_me_query, exact_only=True, roles=roles
+                message, show_me_query, exact_only=True, roles=roles, is_dm=is_dm
             )
             if result is None:
                 return
@@ -934,7 +1069,7 @@ class DiscordAssistClient(discord.Client):
         # conversation, so an old question cannot be answered out of order.
         await self._retire_clarify(key)
         reply, placeholder, follow_up = await self._answer(
-            message, text, key, where, roles=roles
+            message, text, key, where, roles=roles, is_dm=is_dm
         )
         last = await self._deliver_reply(message, reply or EMPTY_REPLY, placeholder)
         if follow_up:
@@ -960,7 +1095,7 @@ class DiscordAssistClient(discord.Client):
         event. The event carries the sender's HA identity as its context;
         without one, no event is fired at all.
         """
-        ha_user_id = self._ha_user_for(message.author.id, roles)
+        ha_user_id = self._ha_user_for(message.author.id, roles, is_dm=is_dm)
         if ha_user_id is None:
             return
         # Discord ids are 64-bit snowflakes, beyond what the frontend can
@@ -985,12 +1120,17 @@ class DiscordAssistClient(discord.Client):
         )
 
     async def _notes_reply(
-        self, author_id: int, command: tuple[str, str], *, roles: Any = None
+        self,
+        author_id: int,
+        command: tuple[str, str],
+        *,
+        roles: Any = None,
+        is_dm: bool | None = None,
     ) -> str:
         """Answer a notes text command for one authorized Discord user."""
         # Fail closed, in depth: should_respond already gated the message,
         # but a note must never be stored for someone with no HA identity.
-        if self._ha_user_for(author_id, roles) is None:
+        if self._ha_user_for(author_id, roles, is_dm=is_dm) is None:
             return "You are not authorized to use standing preferences."
         store = getattr(self.router, "notes_store", None)
         if store is None:
@@ -1275,6 +1415,8 @@ class DiscordAssistClient(discord.Client):
         }
         if roles is not None:
             process_kwargs["role_ids"] = roles
+        if self._has_real_gate():
+            process_kwargs["is_dm"] = is_dm
         try:
             detailed = await self._process_detailed(**process_kwargs)
             reply = detailed.speech or EMPTY_REPLY
@@ -1317,6 +1459,7 @@ class DiscordAssistClient(discord.Client):
         *,
         exact_only: bool = False,
         roles: Any = None,
+        is_dm: bool | None = None,
     ) -> SnapshotResult | None:
         """Run the snapshot fetch with the capped typing indicator.
 
@@ -1331,6 +1474,8 @@ class DiscordAssistClient(discord.Client):
         }
         if roles is not None:
             kwargs["role_ids"] = roles
+        if is_dm is not None and self._has_real_gate():
+            kwargs["is_dm"] = is_dm
         try:
             return await self.router.process_snapshot(**kwargs)
         except PermissionError:
@@ -1373,6 +1518,7 @@ class DiscordAssistClient(discord.Client):
         where: MessageContext,
         *,
         roles: Any = None,
+        is_dm: bool | None = None,
     ) -> tuple[str, discord.Message | None, bool]:
         """Process the message with a capped typing indicator and a placeholder.
 
@@ -1395,6 +1541,8 @@ class DiscordAssistClient(discord.Client):
         }
         if roles is not None:
             process_kwargs["role_ids"] = roles
+        if is_dm is not None and self._has_real_gate():
+            process_kwargs["is_dm"] = is_dm
         task = asyncio.create_task(self._process_detailed(**process_kwargs))
         placeholder: discord.Message | None = None
         try:

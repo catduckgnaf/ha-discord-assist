@@ -31,6 +31,12 @@ CONF_CLARIFY_BUTTONS_HEURISTIC = "clarify_buttons_heuristic"
 # "deny_entities": [...], "read_only": bool}} - see llm_api.resolve_scope.
 CONF_LLM_SCOPES = "llm_scopes"
 CONF_ROLE_MAP = "role_map"
+CONF_PROFILES = "profiles"
+CONF_PROFILE_USER_MAP = "profile_user_map"
+CONF_PROFILE_ROLE_MAP = "profile_role_map"
+
+# Audit event fired for every handled request (see ConversationRouter).
+EVENT_REQUEST = f"{DOMAIN}_request"
 
 # The LLM API this integration registers for Discord-facing agents.
 LLM_API_ID = "discord_assist"
