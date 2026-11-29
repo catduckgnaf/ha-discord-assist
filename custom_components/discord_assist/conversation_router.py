@@ -336,6 +336,8 @@ class ConversationRouter:
         if not role_ids or not self.role_map:
             return False, None
         if isinstance(role_ids, RoleResolution):
+            if not role_ids.resolved:
+                return True, None
             if role_ids.guild_role_positions:
                 guild_groups = role_ids.guild_role_positions
             else:

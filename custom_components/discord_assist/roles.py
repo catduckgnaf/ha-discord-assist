@@ -204,11 +204,11 @@ class RoleResolver:
             return RoleResolution(role_ids=frozenset(), resolved=True)
 
         per_guild: list[tuple[tuple[int, int], ...]] = []
-        all_ok = True
         for candidate_guild in guilds:
             role_pairs, ok = await self._resolve_in_guild(author.id, candidate_guild)
+            if not ok:
+                # Never return a partial cross-guild role set when any guild failed.
+                return RoleResolution.from_guild_roles((), resolved=False)
             if role_pairs:
                 per_guild.append(role_pairs)
-            if not ok:
-                all_ok = False
-        return RoleResolution.from_guild_roles(per_guild, resolved=all_ok)
+        return RoleResolution.from_guild_roles(per_guild, resolved=True)

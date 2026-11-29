@@ -313,6 +313,31 @@ async def test_dm_cross_guild_role_positions_do_not_compete(hass: HomeAssistant)
     assert single_mapped.ha_user_for(7, role_ids=resolution) == "ha-a"
 
 
+async def test_dm_partial_guild_failure_fails_closed(hass: HomeAssistant):
+    """If any guild lookup fails in a DM, role-based identity fails closed."""
+    resolver = RoleResolver()
+    ok_guild = _guild(
+        guild_id=101,
+        fetch=AsyncMock(return_value=_member(7, [10], positions={10: 5})),
+    )
+    failing_guild = _guild(
+        guild_id=202,
+        fetch=AsyncMock(side_effect=RuntimeError("discord down")),
+    )
+    resolution = await resolver.resolve(
+        author=SimpleNamespace(id=7), guild=None, guilds=[ok_guild, failing_guild]
+    )
+    assert resolution.resolved is False
+    assert resolution.role_ids == frozenset()
+    assert resolution.guild_role_positions == ()
+
+    router = _router(hass, role_map={10: "ha-a"})
+    assert router.ha_user_for(7, role_ids=resolution) is None
+    # Defense-in-depth: even if partial roles were supplied with resolved=False.
+    partial = RoleResolution.from_guild_roles([[(10, 5)]], resolved=False)
+    assert router.ha_user_for(7, role_ids=partial) is None
+
+
 async def test_setup_entry_clears_role_resolution_issue(
     hass: HomeAssistant, enable_custom_integrations, setup_core_components
 ):
