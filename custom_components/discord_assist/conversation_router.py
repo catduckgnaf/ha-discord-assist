@@ -300,24 +300,10 @@ class ConversationRouter:
         """Whether any Discord role is mapped to an HA user in the options."""
         return bool(self.role_map)
 
-    def _role_ha_user(
-        self, role_ids: Iterable[int] | RoleResolution | None
+    def _pick_role_user_in_guild(
+        self, pairs: tuple[tuple[int, int], ...]
     ) -> tuple[bool, str | None]:
-        """Resolve ``role_map`` for ``role_ids``, returning ``(matched, ha_user)``.
-
-        When multiple mapped roles apply, the highest Discord role position
-        wins. If the highest-positioned mapped roles tie and map to different
-        HA users (including bare role-id sets without position metadata), fail
-        closed and refuse rather than picking by arbitrary iteration order.
-        """
-        if not role_ids or not self.role_map:
-            return False, None
-        if isinstance(role_ids, RoleResolution):
-            pairs = role_ids.role_positions or tuple(
-                (rid, 0) for rid in role_ids.role_ids
-            )
-        else:
-            pairs = tuple((rid, 0) for rid in role_ids)
+        """Resolve ``role_map`` within one guild (highest wins, ties fail closed)."""
         matched = [
             (rid, pos, ha_user)
             for rid, pos in pairs
@@ -335,6 +321,50 @@ class ConversationRouter:
             )
             return True, None
         return True, next(iter(top_users))
+
+    def _role_ha_user(
+        self, role_ids: Iterable[int] | RoleResolution | None
+    ) -> tuple[bool, str | None]:
+        """Resolve ``role_map`` for ``role_ids``, returning ``(matched, ha_user)``.
+
+        Within one guild, the highest Discord role position wins (ties fail
+        closed). Across multiple guilds (e.g. DMs), role positions belong to
+        separate guild hierarchies so they are not compared across guilds: if
+        all guilds with mapped roles agree on one HA user, that user wins; if
+        different guilds resolve to different HA users, fail closed.
+        """
+        if not role_ids or not self.role_map:
+            return False, None
+        if isinstance(role_ids, RoleResolution):
+            if role_ids.guild_role_positions:
+                guild_groups = role_ids.guild_role_positions
+            else:
+                flat = role_ids.role_positions or tuple(
+                    (rid, 0) for rid in role_ids.role_ids
+                )
+                guild_groups = (flat,) if flat else ()
+        else:
+            guild_groups = (tuple((rid, 0) for rid in role_ids),)
+
+        resolved_users: set[str] = set()
+        saw_match = False
+        for pairs in guild_groups:
+            matched, ha_user = self._pick_role_user_in_guild(pairs)
+            if not matched:
+                continue
+            saw_match = True
+            if ha_user is None:
+                return True, None
+            resolved_users.add(ha_user)
+        if not saw_match:
+            return False, None
+        if len(resolved_users) > 1:
+            _LOGGER.warning(
+                "Refusing DM request: user has mapped Discord roles across multiple "
+                "guilds pointing to different Home Assistant users"
+            )
+            return True, None
+        return True, next(iter(resolved_users))
 
     def ha_user_for(
         self,

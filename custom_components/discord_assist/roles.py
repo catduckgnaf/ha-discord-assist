@@ -29,15 +29,32 @@ _LOGGER = logging.getLogger(__name__)
 ROLE_CACHE_TTL = timedelta(minutes=5)
 
 
+def _ordered_positions(
+    role_positions: Iterable[tuple[int, int]] | Iterable[int],
+) -> tuple[tuple[int, int], ...]:
+    """Normalize ``(role_id, position)`` pairs ordered highest position first."""
+    positions: dict[int, int] = {}
+    for item in role_positions:
+        if isinstance(item, tuple):
+            role_id, pos = int(item[0]), int(item[1])
+        else:
+            role_id, pos = int(item), 0
+        positions[role_id] = max(positions.get(role_id, pos), pos)
+    return tuple(sorted(positions.items(), key=lambda pair: (-pair[1], pair[0])))
+
+
 @dataclass(frozen=True)
 class RoleResolution:
-    """Outcome of one role lookup, keeping role positions for precedence."""
+    """Outcome of one role lookup, keeping guild boundaries and positions."""
 
     role_ids: frozenset[int]
     # False when a lookup failed so roles could not be determined reliably.
     resolved: bool
     # ``(role_id, position)`` pairs sorted highest Discord role position first.
     role_positions: tuple[tuple[int, int], ...] = ()
+    # Per-guild ``(role_id, position)`` tuples so callers do not compare
+    # position numbers across unrelated guilds (for example in DMs).
+    guild_role_positions: tuple[tuple[tuple[int, int], ...], ...] = ()
 
     @classmethod
     def from_roles(
@@ -46,19 +63,38 @@ class RoleResolution:
         *,
         resolved: bool,
     ) -> RoleResolution:
-        """Build a resolution from ``(role_id, position)`` pairs or bare ids."""
-        positions: dict[int, int] = {}
-        for item in role_positions:
-            if isinstance(item, tuple):
-                role_id, pos = int(item[0]), int(item[1])
-            else:
-                role_id, pos = int(item), 0
-            positions[role_id] = max(positions.get(role_id, pos), pos)
-        ordered = tuple(sorted(positions.items(), key=lambda pair: (-pair[1], pair[0])))
+        """Build a single-guild resolution from ``(role_id, position)`` pairs or ids."""
+        ordered = _ordered_positions(role_positions)
         return cls(
-            role_ids=frozenset(positions),
+            role_ids=frozenset(rid for rid, _ in ordered),
             resolved=resolved,
             role_positions=ordered,
+            guild_role_positions=(ordered,) if ordered else (),
+        )
+
+    @classmethod
+    def from_guild_roles(
+        cls,
+        guild_roles: Iterable[Iterable[tuple[int, int]]],
+        *,
+        resolved: bool,
+    ) -> RoleResolution:
+        """Build a multi-guild resolution preserving per-guild boundaries."""
+        groups: list[tuple[tuple[int, int], ...]] = []
+        merged: dict[int, int] = {}
+        for roles in guild_roles:
+            ordered = _ordered_positions(roles)
+            if not ordered:
+                continue
+            groups.append(ordered)
+            for rid, pos in ordered:
+                merged[rid] = max(merged.get(rid, pos), pos)
+        flat = tuple(sorted(merged.items(), key=lambda pair: (-pair[1], pair[0])))
+        return cls(
+            role_ids=frozenset(merged),
+            resolved=resolved,
+            role_positions=flat,
+            guild_role_positions=tuple(groups),
         )
 
     def position_of(self, role_id: int) -> int:
@@ -167,11 +203,12 @@ class RoleResolver:
             # A DM with no guild context checked has no roles; nothing failed.
             return RoleResolution(role_ids=frozenset(), resolved=True)
 
-        combined: list[tuple[int, int]] = []
+        per_guild: list[tuple[tuple[int, int], ...]] = []
         all_ok = True
         for candidate_guild in guilds:
             role_pairs, ok = await self._resolve_in_guild(author.id, candidate_guild)
-            combined.extend(role_pairs)
+            if role_pairs:
+                per_guild.append(role_pairs)
             if not ok:
                 all_ok = False
-        return RoleResolution.from_roles(combined, resolved=all_ok)
+        return RoleResolution.from_guild_roles(per_guild, resolved=all_ok)

@@ -286,6 +286,33 @@ async def test_dm_message_authorizes_via_role_mapping(hass: HomeAssistant, monke
     )
 
 
+async def test_dm_cross_guild_role_positions_do_not_compete(hass: HomeAssistant):
+    """Role positions from different guilds must not be compared in DMs."""
+    resolver = RoleResolver()
+    guild_a = _guild(
+        guild_id=101,
+        fetch=AsyncMock(return_value=_member(7, [10], positions={10: 1})),
+    )
+    guild_b = _guild(
+        guild_id=202,
+        fetch=AsyncMock(return_value=_member(7, [20], positions={20: 99})),
+    )
+    resolution = await resolver.resolve(
+        author=SimpleNamespace(id=7), guild=None, guilds=[guild_a, guild_b]
+    )
+    assert len(resolution.guild_role_positions) == 2
+
+    conflicting = _router(hass, role_map={10: "ha-a", 20: "ha-b"})
+    assert conflicting.ha_user_for(7, role_ids=resolution) is None
+
+    agreeing = _router(hass, role_map={10: "ha-same", 20: "ha-same"})
+    assert agreeing.ha_user_for(7, role_ids=resolution) == "ha-same"
+
+    # Unmapped roles in another guild do not interfere with the mapped guild.
+    single_mapped = _router(hass, role_map={10: "ha-a"})
+    assert single_mapped.ha_user_for(7, role_ids=resolution) == "ha-a"
+
+
 async def test_setup_entry_clears_role_resolution_issue(
     hass: HomeAssistant, enable_custom_integrations, setup_core_components
 ):
