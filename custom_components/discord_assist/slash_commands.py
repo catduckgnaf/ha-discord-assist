@@ -143,9 +143,16 @@ def build_command_tree(client: DiscordAssistClient) -> app_commands.CommandTree:
             if callable(resolve_fn)
             else None
         )
+        scope_fn = getattr(client, "_interaction_scope", None)
+        scope = scope_fn(interaction) if callable(scope_fn) else None
+        is_dm = scope[0] if scope is not None else None
         ha_user_fn = getattr(client, "_ha_user_for", None)
         if callable(ha_user_fn):
-            return ha_user_fn(user.id, roles)
+            return (
+                ha_user_fn(user.id, roles, is_dm=is_dm)
+                if is_dm is not None
+                else ha_user_fn(user.id, roles)
+            )
         return client.router.ha_user_for(user.id)
 
     async def gate(interaction: discord.Interaction) -> bool:
@@ -211,7 +218,12 @@ def build_command_tree(client: DiscordAssistClient) -> app_commands.CommandTree:
         if not await gate(interaction):
             return
         async with acknowledged(interaction, thinking=True):
-            key = client.interaction_conversation_key(interaction)
+            async_key_fn = getattr(client, "async_interaction_conversation_key", None)
+            key = (
+                await async_key_fn(interaction)
+                if callable(async_key_fn)
+                else client.interaction_conversation_key(interaction)
+            )
             if key is not None:
                 await client.router.reset_conversation(key)
             await _edit_reply(
@@ -225,7 +237,18 @@ def build_command_tree(client: DiscordAssistClient) -> app_commands.CommandTree:
         if not await gate(interaction):
             return
         async with acknowledged(interaction, thinking=True, ephemeral=True):
-            reply = await client._notes_reply(interaction.user.id, command)
+            resolve_fn = getattr(client, "_resolve_roles", None)
+            roles = (
+                await resolve_fn(interaction.user, getattr(interaction, "guild", None))
+                if callable(resolve_fn)
+                else None
+            )
+            scope_fn = getattr(client, "_interaction_scope", None)
+            scope = scope_fn(interaction) if callable(scope_fn) else None
+            is_dm = scope[0] if scope is not None else None
+            reply = await client._notes_reply(
+                interaction.user.id, command, roles=roles, is_dm=is_dm
+            )
             await _edit_reply(interaction, reply)
 
     @tree.command(name="remember", description="Save a standing preference note")

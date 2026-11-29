@@ -787,3 +787,49 @@ async def test_notes_reply_refuses_user_without_identity(monkeypatch, hass):
     reply = await client._notes_reply(7, ("add", "sneaky"))
     assert "not authorized" in reply
     assert await store.async_notes_for(7) == []
+
+
+async def test_on_message_passes_member_roles(hass, monkeypatch):
+    """Guild members pass resolved role ids; DMs without guilds stay unverified."""
+    from datetime import timedelta
+
+    from custom_components.discord_assist.conversation_cache import ConversationCache
+    from custom_components.discord_assist.conversation_router import (
+        DetailedReply,
+        Profile,
+    )
+
+    router = ConversationRouter(
+        hass=hass,
+        agent_id="conversation.ollama",
+        language=None,
+        channels={111},
+        respond_dms=True,
+        respond_mentions=True,
+        allowlist=set(),
+        user_map={},
+        fallback_user=None,
+        cache=ConversationCache(timedelta(minutes=15)),
+        speaker_context=False,
+        profiles={"kids": Profile(name="kids", ha_user="ha-kids")},
+        profile_role_map={50: "kids"},
+    )
+    router.process_detailed = AsyncMock(return_value=DetailedReply(speech="hi"))
+    client = _client(router, monkeypatch)
+    msg = _message("hi")
+    member = MagicMock(spec=discord.Member)
+    member.id = 7
+    member.bot = False
+    member.display_name = "Catduck"
+    member.roles = [SimpleNamespace(id=50), SimpleNamespace(id=60)]
+    msg.author = member
+    await client.on_message(msg)
+    router.process_detailed.assert_awaited_once()
+    assert router.process_detailed.call_args.kwargs["role_ids"].role_ids == frozenset(
+        {50, 60}
+    )
+
+    router.process_detailed.reset_mock()
+    dm_msg = _message("hi", is_dm=True)
+    await client.on_message(dm_msg)
+    router.process_detailed.assert_not_awaited()

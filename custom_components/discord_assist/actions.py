@@ -141,12 +141,18 @@ def make_action_handler(
             if callable(resolve_fn)
             else None
         )
+        scope_fn = getattr(client, "_interaction_scope", None)
+        scope = scope_fn(interaction) if callable(scope_fn) else None
+        is_dm = scope[0] if scope is not None else None
         ha_user_fn = getattr(client, "_ha_user_for", None)
-        ha_user_id = (
-            ha_user_fn(user.id, roles)
-            if callable(ha_user_fn)
-            else client.router.ha_user_for(user.id)
-        )
+        if callable(ha_user_fn):
+            ha_user_id = (
+                ha_user_fn(user.id, roles, is_dm=is_dm)
+                if is_dm is not None
+                else ha_user_fn(user.id, roles)
+            )
+        else:
+            ha_user_id = client.router.ha_user_for(user.id)
         message = getattr(interaction, "message", None)
         channel_id = getattr(interaction, "channel_id", None) or getattr(
             getattr(message, "channel", None), "id", None

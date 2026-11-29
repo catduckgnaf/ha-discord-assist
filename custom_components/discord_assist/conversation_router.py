@@ -5,13 +5,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import Iterable
+import time
+from collections.abc import Iterable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from datetime import time as dt_time
 from datetime import timedelta
 from typing import Any
 
 from homeassistant.components.conversation import ConversationResult, async_converse
+from homeassistant.components.logbook import async_log_entry as logbook_async_log_entry
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import area_registry as ar
@@ -35,6 +38,9 @@ from .const import (
     CONF_IDLE_MINUTES,
     CONF_LANGUAGE,
     CONF_PREFER_LOCAL,
+    CONF_PROFILE_ROLE_MAP,
+    CONF_PROFILE_USER_MAP,
+    CONF_PROFILES,
     CONF_RATE_LIMIT_BURST,
     CONF_RATE_LIMIT_PER_MINUTE,
     CONF_RESPOND_DMS,
@@ -59,6 +65,7 @@ from .const import (
     DEFAULT_SPEAKER_CONTEXT,
     DEFAULT_TIMER_MENTION,
     DOMAIN,
+    EVENT_REQUEST,
     ISSUE_ROLE_RESOLUTION,
     LOCAL_AGENT_ID,
     issue_id,
@@ -110,6 +117,117 @@ class MessageContext:
     channel_name: str | None = None
     channel_id: int | None = None
     parent_id: int | None = None
+
+
+def _parse_hhmm(value: str) -> dt_time | None:
+    try:
+        hour, minute = (int(part) for part in value.strip().split(":", 1))
+    except ValueError:
+        return None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return dt_time(hour, minute)
+
+
+def parse_quiet_hours(value: str | None) -> tuple[dt_time, dt_time] | None:
+    """Parse a "21:00-07:00" quiet-hours window, or None if unset/invalid."""
+    if not value:
+        return None
+    parts = str(value).split("-", 1)
+    if len(parts) != 2:
+        _LOGGER.warning("Ignoring invalid quiet_hours value: %r", value)
+        return None
+    start, end = _parse_hhmm(parts[0]), _parse_hhmm(parts[1])
+    if start is None or end is None:
+        _LOGGER.warning("Ignoring invalid quiet_hours value: %r", value)
+        return None
+    return (start, end)
+
+
+@dataclass(frozen=True)
+class Profile:
+    """An access profile: who a Discord user acts as and where/when.
+
+    Phase A enforces identity (``ha_user``), gatekeeping (``channels``,
+    ``dms``, ``quiet_hours``, ``rate_limit``) and agent choice (``agent``).
+    ``areas``, ``domains`` and ``confirm`` are stored now but only enforced
+    in phases B and C (scoped tools and approval buttons); nothing in this
+    phase reads them.
+
+    A profile with ``ha_user`` set to None is a deny profile: anyone mapped
+    to it is ignored, and a deny mapping beats any allow mapping.
+    """
+
+    name: str
+    ha_user: str | None = None
+    channels: frozenset[int] = frozenset()
+    dms: bool = True
+    quiet_hours: str | None = None
+    rate_limit: int | None = None
+    agent: str | None = None
+    areas: tuple[str, ...] = ()
+    domains: tuple[str, ...] = ()
+    confirm: tuple[str, ...] = ()
+
+    @property
+    def is_deny(self) -> bool:
+        """A profile with no HA user denies access."""
+        return self.ha_user is None
+
+    def in_quiet_hours(self, at: dt_time) -> bool:
+        """Whether a local time of day falls in the quiet window.
+
+        The window may wrap past midnight ("21:00-07:00").
+        """
+        window = parse_quiet_hours(self.quiet_hours)
+        if window is None:
+            return False
+        start, end = window
+        if start <= end:
+            return start <= at < end
+        return at >= start or at < end
+
+
+def _parse_profile_rate_limit(value: Any, name: str) -> int | None:
+    if value in (None, ""):
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        pass
+    except TypeError:
+        pass
+    _LOGGER.warning("Ignoring invalid rate_limit for profile %s", name)
+    return None
+
+
+def _profile_from_dict(name: str, data: Mapping) -> Profile:
+    rate_limit = _parse_profile_rate_limit(data.get("rate_limit"), name)
+    return Profile(
+        name=str(name),
+        ha_user=data.get("ha_user") or None,
+        channels=frozenset(
+            _coerce_int_set(data.get("channels") or [], "profile channel")
+        ),
+        dms=bool(data.get("dms", True)),
+        quiet_hours=data.get("quiet_hours") or None,
+        rate_limit=rate_limit,
+        agent=data.get("agent") or None,
+        areas=tuple(str(v) for v in (data.get("areas") or [])),
+        domains=tuple(str(v) for v in (data.get("domains") or [])),
+        confirm=tuple(str(v) for v in (data.get("confirm") or [])),
+    )
+
+
+def profiles_from_options(raw) -> dict[str, Profile]:
+    """Build Profile objects from the stored ``profiles`` option."""
+    profiles: dict[str, Profile] = {}
+    for name, data in (raw or {}).items():
+        if isinstance(data, Mapping):
+            profiles[str(name)] = _profile_from_dict(str(name), data)
+        else:
+            _LOGGER.warning("Ignoring non-mapping profile: %r", name)
+    return profiles
 
 
 def _coerce_int_set(values, field_name):
@@ -237,6 +355,33 @@ def _local_needs_fallback(result: ConversationResult) -> bool:
     )
 
 
+# Sentinel deny profile used when deny-role mappings exist and role lookup failed.
+_UNRESOLVED_DENY_PROFILE = Profile(name="deny", ha_user=None)
+
+
+@dataclass(frozen=True)
+class ResolvedRequest:
+    """Resolved identity, profile, target agent/device, and conversation key."""
+
+    profile: Profile | None
+    ha_user_id: str | None
+    agent_id: str | None
+    device_id: str | None
+    conversation_key: str | None
+    role_resolution_failed: bool = False
+
+
+@dataclass(frozen=True)
+class GateResult:
+    """Outcome of running the single router gate on a request."""
+
+    allowed: bool
+    resolved: ResolvedRequest
+    reason: str | None = None
+    should_notify: bool = False
+    audited: bool = False
+
+
 @dataclass
 class ConversationRouter:
     """Filters Discord messages and dispatches them to an HA conversation agent."""
@@ -277,6 +422,12 @@ class ConversationRouter:
     notes_store: NotesStore | None = None
     config_entry_id: str | None = None
     event_exclude_text: bool = DEFAULT_EVENT_EXCLUDE_TEXT
+    profiles: dict[str, Profile] = field(default_factory=dict)
+    profile_user_map: dict[int, str] = field(default_factory=dict)
+    profile_role_map: dict[int, str] = field(default_factory=dict)
+    _rate_windows: dict[int, list[float]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
     # None means "not yet synced with the issue registry since setup/reload".
     _role_issue_reported: bool | None = field(default=None, init=False, repr=False)
 
@@ -285,114 +436,277 @@ class ConversationRouter:
             self.rate_limiter = RateLimiter(
                 self.rate_limit_per_minute, self.rate_limit_burst
             )
+        if self.role_map:
+            self.profiles = dict(self.profiles)
+            self.profile_role_map = dict(self.profile_role_map)
+            for role_id, ha_user in self.role_map.items():
+                if role_id not in self.profile_role_map and ha_user:
+                    pname = f"_role_{ha_user}"
+                    self.profiles.setdefault(
+                        pname,
+                        Profile(name=pname, ha_user=ha_user, dms=self.respond_dms),
+                    )
+                    self.profile_role_map[role_id] = pname
 
     @property
     def has_authorized_users(self) -> bool:
         """Whether anyone at all can talk to the bot with this configuration."""
-        return (
-            bool(self.user_map)
-            or any(bool(v) for v in self.role_map.values())
-            or (bool(self.allowlist) and self.fallback_user is not None)
+        if bool(self.user_map) or (
+            bool(self.allowlist) and self.fallback_user is not None
+        ):
+            return True
+        assigned = list(self.profile_user_map.values()) + list(
+            self.profile_role_map.values()
+        )
+        return any(
+            (profile := self.profiles.get(name)) is not None
+            and not profile.is_deny
+            and bool(profile.ha_user)
+            for name in assigned
         )
 
     @property
     def role_mapping_configured(self) -> bool:
-        """Whether any Discord role is mapped to an HA user in the options."""
-        return bool(self.role_map)
+        """Whether any Discord role is mapped to a profile in the options."""
+        return bool(self.profile_role_map)
 
-    def _pick_role_user_in_guild(
-        self, pairs: tuple[tuple[int, int], ...]
-    ) -> tuple[bool, str | None]:
-        """Resolve ``role_map`` within one guild (highest wins, ties fail closed)."""
-        matched = [
-            (rid, pos, ha_user)
-            for rid, pos in pairs
-            if (ha_user := self.role_map.get(rid))
-        ]
-        if not matched:
-            return False, None
-        max_pos = max(pos for _, pos, _ in matched)
-        top_users = {ha_user for _, pos, ha_user in matched if pos == max_pos}
-        if len(top_users) > 1:
-            _LOGGER.warning(
-                "Refusing request: user has tied mapped Discord roles at position "
-                "%s pointing to different Home Assistant users",
-                max_pos,
-            )
-            return True, None
-        return True, next(iter(top_users))
+    @property
+    def has_deny_role_mappings(self) -> bool:
+        """Whether any role mapping points to a deny profile."""
+        return any(
+            (profile := self.profiles.get(name)) is not None and profile.is_deny
+            for name in self.profile_role_map.values()
+        )
 
-    def _role_ha_user(
-        self, role_ids: Iterable[int] | RoleResolution | None
-    ) -> tuple[bool, str | None]:
-        """Resolve ``role_map`` for ``role_ids``, returning ``(matched, ha_user)``.
+    def _legacy_profile(self, discord_user_id: int) -> Profile | None:
+        """Implicit default profile synthesized from the legacy options.
 
-        Within one guild, the highest Discord role position wins (ties fail
-        closed). Across multiple guilds (e.g. DMs), role positions belong to
-        separate guild hierarchies so they are not compared across guilds: if
-        all guilds with mapped roles agree on one HA user, that user wins; if
-        different guilds resolve to different HA users, fail closed.
+        Entries with only ``user_map`` / ``allowlist`` / ``fallback_ha_user``
+        behave exactly as before profiles existed: the profile carries the
+        resolved HA user and no per-profile restrictions (empty channels
+        means the global channel and mention rules apply, and ``dms``
+        mirrors the global respond-to-DMs setting).
         """
-        if not role_ids or not self.role_map:
-            return False, None
+        if (
+            discord_user_id not in self.user_map
+            and discord_user_id not in self.allowlist
+        ):
+            return None
+        ha_user = resolve_ha_user_id(self.user_map, self.fallback_user, discord_user_id)
+        if ha_user is None:
+            return None
+        return Profile(name="default", ha_user=ha_user, dms=self.respond_dms)
+
+    @staticmethod
+    def _unpack_roles(
+        role_ids: Iterable[int] | RoleResolution | None,
+        *,
+        is_dm: bool | None,
+        has_deny_roles: bool,
+    ) -> tuple[
+        tuple[tuple[tuple[int, int], ...], ...],
+        tuple[tuple[int, int], ...],
+        bool,
+    ]:
+        """Return ``(guild_groups, flat_pairs, verified)`` for ``role_ids``."""
         if isinstance(role_ids, RoleResolution):
             if not role_ids.resolved:
-                return True, None
-            if role_ids.guild_role_positions:
-                guild_groups = role_ids.guild_role_positions
-            else:
-                flat = role_ids.role_positions or tuple(
-                    (rid, 0) for rid in role_ids.role_ids
-                )
-                guild_groups = (flat,) if flat else ()
-        else:
-            guild_groups = (tuple((rid, 0) for rid in role_ids),)
+                return (), (), False
+            flat = role_ids.role_positions or tuple(
+                (rid, 0) for rid in role_ids.role_ids
+            )
+            groups = role_ids.guild_role_positions or ((flat,) if flat else ())
+            return groups, flat, True
+        if role_ids is None:
+            return (), (), not (bool(is_dm) and has_deny_roles)
+        pairs = tuple((int(rid), 0) for rid in role_ids)
+        # In a DM, an empty list without RoleResolution did not verify guild roles.
+        if bool(is_dm) and has_deny_roles and not pairs:
+            return (), (), False
+        return ((pairs,) if pairs else ()), pairs, True
 
-        resolved_users: set[str] = set()
-        saw_match = False
-        for pairs in guild_groups:
-            matched, ha_user = self._pick_role_user_in_guild(pairs)
-            if not matched:
+    def _pick_profile_in_guild(
+        self, pairs: tuple[tuple[int, int], ...]
+    ) -> tuple[bool, Profile | None]:
+        """Pick the highest-positioned mapped role profile within one guild."""
+        matched: list[tuple[int, str, Profile]] = []
+        saw_mapping = False
+        for role_id, pos in pairs:
+            name = self.profile_role_map.get(role_id)
+            if name is None:
                 continue
-            saw_match = True
-            if ha_user is None:
-                return True, None
-            resolved_users.add(ha_user)
-        if not saw_match:
-            return False, None
-        if len(resolved_users) > 1:
+            saw_mapping = True
+            profile = self.profiles.get(name)
+            if profile is not None:
+                matched.append((pos, name, profile))
+        if not matched:
+            return saw_mapping, None
+        max_pos = max(pos for pos, _, _ in matched)
+        top_names = {name for pos, name, _ in matched if pos == max_pos}
+        if len(top_names) > 1:
             _LOGGER.warning(
-                "Refusing DM request: user has mapped Discord roles across multiple "
-                "guilds pointing to different Home Assistant users"
+                "Refusing request: user has tied mapped Discord roles at position "
+                "%s pointing to different profiles (%s)",
+                max_pos,
+                ", ".join(sorted(top_names)),
             )
             return True, None
-        return True, next(iter(resolved_users))
+        chosen_name = next(iter(top_names))
+        return True, self.profiles[chosen_name]
+
+    def _role_profile(
+        self, guild_groups: tuple[tuple[tuple[int, int], ...], ...]
+    ) -> tuple[bool, Profile | None]:
+        """Resolve role mappings respecting per-guild position boundaries."""
+        resolved_names: set[str] = set()
+        saw_mapping = False
+        for pairs in guild_groups:
+            matched, profile = self._pick_profile_in_guild(pairs)
+            if not matched:
+                continue
+            saw_mapping = True
+            if profile is None:
+                return True, None
+            resolved_names.add(profile.name)
+        if not saw_mapping:
+            return False, None
+        if len(resolved_names) > 1:
+            _LOGGER.warning(
+                "Refusing DM request: user has mapped Discord roles across multiple "
+                "guilds pointing to different profiles (%s)",
+                ", ".join(sorted(resolved_names)),
+            )
+            return True, None
+        chosen_name = next(iter(resolved_names))
+        return True, self.profiles[chosen_name]
+
+    def profile_for(
+        self,
+        discord_user_id: int,
+        role_ids: Iterable[int] | RoleResolution | None = None,
+        *,
+        is_dm: bool | None = None,
+    ) -> Profile | None:
+        """Profile a Discord user gets, or None if they may not use the bot.
+
+        Assignment precedence:
+        1. Deny beats allow, from either ``profile_user_map`` or
+           ``profile_role_map``. When any role maps to a deny profile and
+           member roles could not be verified, fail closed with deny.
+        2. User mapping beats role mapping (including legacy ``user_map``).
+        3. Role mapping (highest Discord role position wins per guild; conflicting
+           ties within a guild or across guilds fail closed).
+        4. Legacy ``allowlist`` + ``fallback_ha_user``.
+        """
+        guild_groups, pairs, roles_verified = self._unpack_roles(
+            role_ids, is_dm=is_dm, has_deny_roles=self.has_deny_role_mappings
+        )
+        user_name = self.profile_user_map.get(discord_user_id)
+        role_names = [
+            self.profile_role_map[role_id]
+            for role_id, _ in pairs
+            if role_id in self.profile_role_map
+        ]
+        # Deny beats allow, from either kind of mapping.
+        for name in [user_name, *role_names]:
+            if name is not None:
+                profile = self.profiles.get(name)
+                if profile is not None and profile.is_deny:
+                    return profile
+        if self.has_deny_role_mappings and not roles_verified:
+            return _UNRESOLVED_DENY_PROFILE
+        if user_name is not None:
+            # A user mapping beats role mappings, even a dangling one.
+            return self.profiles.get(user_name)
+        if discord_user_id in self.user_map:
+            return self._legacy_profile(discord_user_id)
+        if not roles_verified and self.profile_role_map:
+            return None
+        matched_role, role_profile = self._role_profile(guild_groups)
+        if matched_role:
+            return role_profile
+        return self._legacy_profile(discord_user_id)
 
     def ha_user_for(
         self,
         discord_user_id: int,
         role_ids: Iterable[int] | RoleResolution | None = None,
+        *,
+        is_dm: bool | None = None,
     ) -> str | None:
         """HA user a Discord user acts as, or None if they may not use the bot.
 
-        Fails closed: a Discord user must be mapped or allowlisted, and must
-        resolve to a real HA user. Nobody ever gets an identity-less Context,
-        which Home Assistant treats as unrestricted.
-
-        Resolution order: an explicit user mapping beats a role mapping
-        (``role_ids`` from :meth:`role_resolution_for`), which beats the
-        allowlist-plus-fallback path.
+        Kept for existing callers; the decision now goes through
+        ``profile_for``. Fails closed: nobody ever gets an identity-less
+        Context, which Home Assistant treats as unrestricted.
         """
-        if discord_user_id in self.user_map:
-            return resolve_ha_user_id(
-                self.user_map, self.fallback_user, discord_user_id
-            )
-        matched_role, role_user = self._role_ha_user(role_ids)
-        if matched_role:
-            return role_user
-        if discord_user_id not in self.allowlist:
+        profile = self.profile_for(discord_user_id, role_ids, is_dm=is_dm)
+        if profile is None or profile.is_deny:
             return None
-        return resolve_ha_user_id(self.user_map, self.fallback_user, discord_user_id)
+        return profile.ha_user
+
+    def _local_time(self) -> dt_time:
+        """Current local time of day (split out so tests can pin it)."""
+        return dt_util.now().time()
+
+    def _rate_limit_exceeded(self, profile: Profile, discord_user_id: int) -> bool:
+        """Whether the user is over the profile's per-minute rate limit."""
+        if not profile.rate_limit:
+            return False
+        window = self._rate_windows.get(discord_user_id, [])
+        cutoff = time.monotonic() - 60
+        return len([stamp for stamp in window if stamp > cutoff]) >= profile.rate_limit
+
+    def _record_rate_use(self, profile: Profile, discord_user_id: int) -> None:
+        if not profile.rate_limit:
+            return
+        now = time.monotonic()
+        window = [
+            stamp
+            for stamp in self._rate_windows.get(discord_user_id, [])
+            if stamp > now - 60
+        ]
+        window.append(now)
+        self._rate_windows[discord_user_id] = window
+
+    def _audit(
+        self,
+        *,
+        discord_user_id: int,
+        profile: Profile | None,
+        where: MessageContext,
+        agent_id: str | None,
+        outcome: str,
+        context: Context | None,
+    ) -> None:
+        """Fire the audit event and, with a Context, write a logbook entry."""
+        hass = self.hass
+        if hass is None or not hasattr(hass, "bus"):
+            return
+        profile_name = profile.name if profile is not None else None
+        try:
+            hass.bus.async_fire(
+                EVENT_REQUEST,
+                {
+                    "discord_user_id": discord_user_id,
+                    "profile": profile_name,
+                    "channel_id": where.channel_id,
+                    "agent_id": agent_id,
+                    "outcome": outcome,
+                },
+                context=context,
+            )
+            if context is not None:
+                logbook_async_log_entry(
+                    hass,
+                    "Discord Assist",
+                    f"Discord user {discord_user_id} (profile {profile_name}) "
+                    f"in channel {where.channel_id}: {outcome}",
+                    domain=DOMAIN,
+                    context=context,
+                )
+        except Exception:  # noqa: BLE001 - audit must never break a request
+            _LOGGER.exception("Failed to write Discord Assist audit entry")
 
     async def reset_conversation(self, conversation_key: str) -> None:
         """Forget the cached conversation id for a key (the `reset` command).
@@ -491,21 +805,179 @@ class ConversationRouter:
         discord_user_id: int,
         channel_id: int | None = None,
         parent_id: int | None = None,
+        *,
+        profile: Profile | None = None,
     ) -> str | None:
-        """Conversation agent for a message: user, then channel, then default.
+        """Conversation agent for a message: user, profile, channel, then default.
 
         A thread inherits its parent channel's agent, the same way it
-        inherits the parent's room and listening setting. This is the single
-        resolution point: permissions phase A (issue #12) should reuse it
-        for its per-profile agent instead of duplicating the precedence.
+        inherits the parent's room and listening setting.
         """
         if discord_user_id in self.agent_map_user:
             return self.agent_map_user[discord_user_id]
+        if profile is not None and profile.agent:
+            return profile.agent
         if channel_id in self.agent_map_channel:
             return self.agent_map_channel[channel_id]
         if parent_id is not None:
             return self.agent_map_channel.get(parent_id, self.agent_id)
         return self.agent_id
+
+    def resolve(
+        self,
+        *,
+        discord_user_id: int,
+        channel_id: int | None = None,
+        parent_id: int | None = None,
+        is_dm: bool | None = None,
+        role_ids: Iterable[int] | RoleResolution | None = None,
+        profile: Profile | None = None,
+    ) -> ResolvedRequest:
+        """Resolve profile, HA user, agent, device, and conversation key together."""
+        if profile is None:
+            profile = self.profile_for(discord_user_id, role_ids, is_dm=is_dm)
+        role_failed = (
+            isinstance(role_ids, RoleResolution)
+            and not role_ids.resolved
+            and self.has_deny_role_mappings
+        )
+        ha_user_id = None if (profile is None or profile.is_deny) else profile.ha_user
+        agent_id = self.agent_for(
+            discord_user_id, channel_id, parent_id, profile=profile
+        )
+        device_id = self.device_for(channel_id, parent_id)
+        key = (
+            make_conversation_key(
+                is_dm=bool(is_dm),
+                channel_id=channel_id or 0,
+                author_id=discord_user_id,
+                agent_id=agent_id,
+                scope=self.conversation_scope,
+            )
+            if (channel_id is not None or is_dm is not None)
+            else None
+        )
+        return ResolvedRequest(
+            profile=profile,
+            ha_user_id=ha_user_id,
+            agent_id=agent_id,
+            device_id=device_id,
+            conversation_key=key,
+            role_resolution_failed=role_failed,
+        )
+
+    def gate(
+        self,
+        *,
+        discord_user_id: int,
+        channel_id: int | None = None,
+        parent_id: int | None = None,
+        is_dm: bool | None = None,
+        was_mentioned: bool = False,
+        role_ids: Iterable[int] | RoleResolution | None = None,
+        where: MessageContext | None = None,
+        check_listening: bool = True,
+        consume_rate: bool = False,
+        rate_checked: bool = False,
+        audit_blocked: bool = False,
+    ) -> GateResult:
+        """Single gate path for messages, commands, and slash commands."""
+        where = where or MessageContext(channel_id=channel_id, parent_id=parent_id)
+        if check_listening and not is_dm:
+            listened = (
+                (channel_id is not None and channel_id in self.channels)
+                or (parent_id is not None and parent_id in self.channels)
+                or (was_mentioned and self.respond_mentions)
+            )
+            if not listened:
+                empty = ResolvedRequest(
+                    profile=None,
+                    ha_user_id=None,
+                    agent_id=self.agent_id,
+                    device_id=self.device_for(channel_id, parent_id),
+                    conversation_key=None,
+                )
+                return GateResult(allowed=False, resolved=empty, reason="not_listened")
+
+        resolved = self.resolve(
+            discord_user_id=discord_user_id,
+            channel_id=channel_id,
+            parent_id=parent_id,
+            is_dm=is_dm,
+            role_ids=role_ids,
+        )
+        profile = resolved.profile
+        if profile is None:
+            if audit_blocked and not check_listening:
+                self._audit(
+                    discord_user_id=discord_user_id,
+                    profile=None,
+                    where=where,
+                    agent_id=resolved.agent_id,
+                    outcome="denied",
+                    context=None,
+                )
+                return GateResult(
+                    allowed=False, resolved=resolved, reason="denied", audited=True
+                )
+            return GateResult(allowed=False, resolved=resolved, reason="denied")
+
+        if profile.is_deny or resolved.ha_user_id is None:
+            if audit_blocked:
+                self._audit(
+                    discord_user_id=discord_user_id,
+                    profile=profile,
+                    where=where,
+                    agent_id=resolved.agent_id,
+                    outcome="denied",
+                    context=None,
+                )
+                return GateResult(
+                    allowed=False, resolved=resolved, reason="denied", audited=True
+                )
+            return GateResult(allowed=False, resolved=resolved, reason="denied")
+
+        context = Context(user_id=resolved.ha_user_id)
+        blocked = self._blocked_reason(profile, discord_user_id, where, is_dm)
+        if blocked is not None:
+            if audit_blocked:
+                self._audit(
+                    discord_user_id=discord_user_id,
+                    profile=profile,
+                    where=where,
+                    agent_id=resolved.agent_id,
+                    outcome=blocked,
+                    context=context,
+                )
+            return GateResult(
+                allowed=False,
+                resolved=resolved,
+                reason=blocked,
+                audited=audit_blocked,
+            )
+
+        if consume_rate and not rate_checked:
+            decision = self.check_rate_limit(discord_user_id)
+            if not decision.allowed:
+                if audit_blocked:
+                    self._audit(
+                        discord_user_id=discord_user_id,
+                        profile=profile,
+                        where=where,
+                        agent_id=resolved.agent_id,
+                        outcome="rate_limit",
+                        context=context,
+                    )
+                return GateResult(
+                    allowed=False,
+                    resolved=resolved,
+                    reason="global_rate_limit",
+                    should_notify=decision.should_notify,
+                    audited=audit_blocked,
+                )
+            self._record_rate_use(profile, discord_user_id)
+
+        return GateResult(allowed=True, resolved=resolved)
 
     def should_respond(
         self,
@@ -517,16 +989,17 @@ class ConversationRouter:
         parent_id: int | None = None,
         role_ids: Iterable[int] | RoleResolution | None = None,
     ) -> bool:
-        if self.ha_user_for(author_id, role_ids=role_ids) is None:
-            return False
-        if is_dm:
-            return self.respond_dms
-        # A thread inherits its parent channel's listening setting.
-        if channel_id in self.channels or parent_id in self.channels:
-            return True
-        if was_mentioned:
-            return self.respond_mentions
-        return False
+        return self.gate(
+            discord_user_id=author_id,
+            channel_id=channel_id,
+            parent_id=parent_id,
+            is_dm=is_dm,
+            was_mentioned=was_mentioned,
+            role_ids=role_ids,
+            check_listening=True,
+            consume_rate=False,
+            audit_blocked=False,
+        ).allowed
 
     def conversation_key(
         self,
@@ -535,6 +1008,7 @@ class ConversationRouter:
         channel_id: int,
         author_id: int,
         parent_id: int | None = None,
+        role_ids: Iterable[int] | RoleResolution | None = None,
     ) -> str:
         """The conversation key for one request, carrying its resolved agent.
 
@@ -542,11 +1016,21 @@ class ConversationRouter:
         the key always names the agent ``process`` will actually use and
         follows the configured conversation scope.
         """
+        profile = (
+            self.profile_for(author_id, role_ids, is_dm=is_dm)
+            if role_ids is not None
+            else None
+        )
+        agent_id = (
+            self.agent_for(author_id, channel_id, parent_id, profile=profile)
+            if profile is not None and profile.agent
+            else self.agent_for(author_id, channel_id, parent_id)
+        )
         return make_conversation_key(
             is_dm=is_dm,
             channel_id=channel_id,
             author_id=author_id,
-            agent_id=self.agent_for(author_id, channel_id, parent_id),
+            agent_id=agent_id,
             scope=self.conversation_scope,
         )
 
@@ -569,6 +1053,7 @@ class ConversationRouter:
         where: MessageContext | None = None,
         rate_checked: bool = False,
         role_ids: Iterable[int] | RoleResolution | None = None,
+        is_dm: bool | None = None,
     ) -> str:
         """Run one authorized turn and return only its speech."""
         detailed = await self.process_detailed(
@@ -578,6 +1063,7 @@ class ConversationRouter:
             where=where,
             rate_checked=rate_checked,
             role_ids=role_ids,
+            is_dm=is_dm,
         )
         return detailed.speech
 
@@ -590,6 +1076,7 @@ class ConversationRouter:
         where: MessageContext | None = None,
         rate_checked: bool = False,
         role_ids: Iterable[int] | RoleResolution | None = None,
+        is_dm: bool | None = None,
     ) -> DetailedReply:
         """Run one authorized turn through the conversation agent.
 
@@ -597,17 +1084,33 @@ class ConversationRouter:
         request's rate-limit token (the message path throttles before it
         starts typing); otherwise the limit is enforced here.
         """
-        ha_user_id = self.ha_user_for(discord_user_id, role_ids=role_ids)
-        if ha_user_id is None:
-            raise PermissionError(f"Discord user {discord_user_id} is not authorized")
-        if not rate_checked:
-            decision = self.check_rate_limit(discord_user_id)
-            if not decision.allowed:
-                raise RateLimited(decision.should_notify)
         where = where or MessageContext()
-        context = Context(user_id=ha_user_id)
-        device_id = self.device_for(where.channel_id, where.parent_id)
-        agent_id = self.agent_for(discord_user_id, where.channel_id, where.parent_id)
+        gate_res = self.gate(
+            discord_user_id=discord_user_id,
+            channel_id=where.channel_id,
+            parent_id=where.parent_id,
+            is_dm=is_dm,
+            role_ids=role_ids,
+            where=where,
+            check_listening=False,
+            consume_rate=True,
+            rate_checked=rate_checked,
+            audit_blocked=True,
+        )
+        resolved = gate_res.resolved
+        if not gate_res.allowed:
+            if gate_res.reason == "global_rate_limit":
+                raise RateLimited(gate_res.should_notify)
+            profile_name = resolved.profile.name if resolved.profile else "none"
+            raise PermissionError(
+                f"Discord user {discord_user_id} blocked by profile "
+                f"{profile_name}: {gate_res.reason}"
+            )
+        profile = resolved.profile
+        assert profile is not None and resolved.ha_user_id is not None
+        context = Context(user_id=resolved.ha_user_id)
+        device_id = resolved.device_id
+        agent_id = resolved.agent_id
 
         # While this request is in flight, a timer started on the
         # integration device belongs to this channel and user; the timer
@@ -630,7 +1133,7 @@ class ConversationRouter:
         async with self.turns.hold(conversation_key), tracking:
             try:
                 async with asyncio.timeout(self.agent_timeout):
-                    return await self._converse(
+                    reply = await self._converse(
                         text,
                         conversation_key,
                         context,
@@ -640,7 +1143,65 @@ class ConversationRouter:
                         discord_user_id=discord_user_id,
                     )
             except TimeoutError as err:
+                self._audit(
+                    discord_user_id=discord_user_id,
+                    profile=profile,
+                    where=where,
+                    agent_id=agent_id,
+                    outcome="timeout",
+                    context=context,
+                )
                 raise AgentTimeout from err
+            except Exception:
+                self._audit(
+                    discord_user_id=discord_user_id,
+                    profile=profile,
+                    where=where,
+                    agent_id=agent_id,
+                    outcome="error",
+                    context=context,
+                )
+                raise
+        self._audit(
+            discord_user_id=discord_user_id,
+            profile=profile,
+            where=where,
+            agent_id=agent_id,
+            outcome="answered",
+            context=context,
+        )
+        return reply
+
+    def _blocked_reason(
+        self,
+        profile: Profile,
+        discord_user_id: int,
+        where: MessageContext,
+        is_dm: bool | None,
+    ) -> str | None:
+        """Gatekeeping outcome blocking this request, or None to allow it.
+
+        Every check here runs before any agent call.
+        """
+        if (is_dm is True or is_dm is None) and not (self.respond_dms and profile.dms):
+            return "dms_disabled"
+        if (
+            not is_dm
+            and profile.channels
+            and (
+                where.channel_id is None
+                or (
+                    where.channel_id not in profile.channels
+                    and where.parent_id not in profile.channels
+                )
+            )
+        ):
+            return "channel_not_allowed"
+        if profile.in_quiet_hours(self._local_time()):
+            return "quiet_hours"
+        if self._rate_limit_exceeded(profile, discord_user_id):
+            return "rate_limit"
+        return None
 
     async def process_snapshot(
         self,
@@ -672,12 +1233,13 @@ class ConversationRouter:
         context: Context,
         device_id: str | None,
         where: MessageContext,
-        agent_id: str | None,
+        agent_id: str | None = None,
         *,
         discord_user_id: int | None = None,
     ) -> DetailedReply:
         # Prefer-local applies on top of the resolved agent: the local agent
         # is tried first unless the resolved agent already is the local one.
+        agent_id = agent_id or self.agent_id
         if self.prefer_local and agent_id != LOCAL_AGENT_ID:
             # No conversation_id: the local agent is stateless here, and the
             # LLM's history is left alone.
@@ -835,5 +1397,12 @@ class ConversationRouter:
                 opts.get(
                     CONF_CLARIFY_BUTTONS_HEURISTIC, DEFAULT_CLARIFY_BUTTONS_HEURISTIC
                 )
+            ),
+            profiles=profiles_from_options(opts.get(CONF_PROFILES)),
+            profile_user_map=_coerce_int_keys(
+                opts.get(CONF_PROFILE_USER_MAP), "profile Discord user id"
+            ),
+            profile_role_map=_coerce_int_keys(
+                opts.get(CONF_PROFILE_ROLE_MAP), "profile Discord role id"
             ),
         )
